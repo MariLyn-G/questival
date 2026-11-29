@@ -1,0 +1,43 @@
+# Full production-like stack:
+#   docker compose up --build --scale api=3
+services:
+  edge:
+    image: nginx:1.29-alpine
+    ports: ["8080:80"]
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./web:/usr/share/nginx/html:ro
+    depends_on: [api]
+
+  api:
+    build: { context: ., dockerfile: server/Dockerfile }
+    environment:
+      DATABASE_URL: postgres://questival:questival@postgres:5432/questival
+      REDIS_URL: redis://redis:6379
+      WEB_CONCURRENCY: 2     # Node workers per replica
+      PG_POOL_MAX: 10        # per worker
+      RATE_LIMIT_MAX: 1200   # per IP per minute, shared via Redis
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_started }
+    deploy:
+      replicas: 2
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: questival
+      POSTGRES_PASSWORD: questival
+      POSTGRES_DB: questival
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U questival"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
+
+volumes:
+  pgdata:

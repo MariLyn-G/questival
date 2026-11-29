@@ -1,0 +1,122 @@
+# 🧭 Questival
+
+A subscription that sends you **side quests**: small real-life adventures picked to fit your interests, personality, energy, budget and free time.
+
+- Take the quiz to get a free preview of quests picked for you, no account needed.
+- Subscribe (Wanderer / Explorer / Legend) to get 1, 3 or 5 personalised quests every day.
+- Complete quests to earn XP, build streaks and level up. Paid plans can reroll quests they don't like.
+
+## Architecture
+
+```
+            ┌──────────────┐
+ browser ──▶│  nginx edge  │  static front end, gzip, per-IP rate limit,
+            └──────┬───────┘  keep-alive load balancing across replicas
+                   │ /api
+     ┌─────────────┼─────────────┐
+     ▼             ▼             ▼
+ ┌────────┐   ┌────────┐    ┌────────┐   Stateless Fastify API.
+ │ api #1 │   │ api #2 │ …  │ api #N │   Node cluster: 1 worker per core.
+ └───┬────┘   └───┬────┘    └───┬────┘   Scale with --scale api=N / HPA.
+     │            │             │
+     ├────────────┴──────┬──────┘
+     ▼                   ▼
+ ┌────────┐         ┌──────────┐
+ │ Redis  │         │ Postgres │
+ └────────┘         └──────────┘
+ user + daily-quest   users, completions
+ cache, rate limits   (source of truth)
+```
+
+Why it scales:
+
+| Concern | Approach |
+| --- | --- |
+| Recommendation cost | The quest catalogue sits in memory, and scoring is pure arithmetic (microseconds). No ML service or DB call on the hot path. |
+| Hot reads | "Today's quests" and user profiles are read-through cached in Redis. A typical request is one Redis `GET`. |
+| Stable results with no coordination | Daily picks use a seeded PRNG (`userId:day:reroll`), so every replica computes the same answer. |
+| Horizontal scale | API processes keep no state, so add replicas behind nginx. `cluster.js` uses every core in each container. |
+| DB connections | Small pool per worker (`PG_POOL_MAX`). Put PgBouncer in front once replicas × workers × pool gets near `max_connections`. |
+| Abuse | nginx limits per-IP rate at the edge. Fastify adds a Redis-backed per-IP limit that all replicas share. |
+| Input safety | Fastify JSON-schema validation on every route. Bodies capped at 16 KB. Helmet security headers and a strict CSP. |
+| Overhead | Request logging is off by default (`LOG_LEVEL=warn`). Responses use compiled serialisers. |
+
+### Measured throughput
+
+Load-tested with [`loadtest/run.js`](loadtest/run.js) on an 8-core laptop, using **one** Node worker and in-memory storage. The traffic mix is 60% today's quests, 15% profile, 15% anonymous preview, 5% plans and about 5% completions (writes):
+
+| Run | Throughput | p50 | p99 | Errors |
+| --- | --- | --- | --- | --- |
+| Max throughput, 100 connections, 20 s | **21,473 req/s** | 4 ms | 8 ms | 0 |
+| Fixed rate, 1,000 req/s, 15 s | 1,000 req/s | 2 ms | 6 ms | 0 |
+
+With Redis and Postgres each request adds a network hop, but the main cost (Redis `GET`) is still a sub-millisecond operation. Re-run the test against the Docker stack to confirm in your environment (see below).
+
+## Run it
+
+### Local (no dependencies)
+
+```bash
+cd server
+npm install
+npm run dev         # http://localhost:3000  (in-memory storage, one worker)
+npm test
+```
+
+### Production-like stack
+
+```bash
+docker compose up --build --scale api=3      # http://localhost:8080
+```
+
+### Load test
+
+The edge allows only 50 req/s per IP. To test raw capacity, point the test straight at an API process with the app's rate limit off:
+
+```bash
+RATE_LIMIT_MAX=0 PORT=3100 node server/src/cluster.js
+node loadtest/run.js --url http://localhost:3100 --duration 30           # max throughput
+node loadtest/run.js --url http://localhost:3100 --rate 1000 --duration 60  # sustained 1k req/s
+```
+
+The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200 ms.
+
+## API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/meta` | Interest categories and personality traits |
+| GET | `/api/plans` | Subscription plans |
+| GET | `/api/quests` | Full quest catalogue |
+| POST | `/api/recommendations` | Anonymous preview `{ preferences, count }` |
+| POST | `/api/subscriptions` | Subscribe `{ name, email?, plan?, preferences }` |
+| GET | `/api/users/:id` | Profile, XP, streak |
+| PUT | `/api/users/:id/preferences` | Update preferences (re-picks today's quests) |
+| PUT | `/api/users/:id/plan` | Change plan |
+| GET | `/api/users/:id/quests/today` | Today's personalised quests |
+| POST | `/api/users/:id/quests/reroll` | Reroll unfinished quests (paid plans) |
+| POST | `/api/users/:id/quests/:questId/complete` | Complete a quest, earn XP |
+| GET | `/api/users/:id/history` | Completed quests |
+| GET | `/healthz`, `/readyz` | Liveness and readiness (checks DB and Redis) |
+
+**Preferences**: `interests[]` (adventure, creative, food, kindness, learning, outdoors, social, urban, wellness), `traits[]` (introvert, extrovert, curious, creative, active, calm, adventurous, caring, foodie, nature), `energy` 1–3, `boldness` 1–3, `budget` 0–2, `minutes`, `social` (solo / group / either), `setting` (indoor / outdoor / either).
+
+## How recommendations work
+
+[`server/src/engine/recommend.js`](server/src/engine/recommend.js):
+
+1. **Hard filters**: over budget, too long, a group quest for a solo user, or the wrong setting means the quest is never shown.
+2. **Scoring**: interest match (+3). Trait boosts on categories and tags (for example, `foodie` boosts food and cooking). Distance from the preferred energy level, where overshooting costs more than undershooting. Boldness rewards a match or one notch of stretch. Small bonuses for social and setting fit, and for making good use of the available time.
+3. **Variety**: a small seeded random jitter, so picks change day to day but stay the same within a day.
+4. **Diversity**: at most one quest per category until the list is full. Quests a user has already completed are excluded.
+
+Each card explains why it was picked, for example "You're into food" or "Fits your curious side".
+
+## Roadmap / known gaps
+
+- **Auth**: the user ID (UUID v4) works as a bearer token for this MVP. Add real sign-in (magic link or OAuth) and session tokens before launch.
+- **Payments**: changing plan is free in demo mode. Wire up Stripe Checkout and a webhook in `service.changePlan`.
+- **Delivery**: a daily email or push job (queue + worker) that sends each subscriber's quests in the morning.
+- **Catalogue**: move quests to Postgres with an admin UI, and add seasonal or location-aware quests.
+- **Learning**: feed completions and skips back into per-user tag weights.
+- **Postgres path**: covered by the code but not yet exercised in CI. Add an integration test job with Postgres and Redis services.

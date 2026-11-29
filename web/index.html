@@ -1,0 +1,495 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Questival</title>
+  <meta name="description" content="Tell us what you like and how much time you have. Every day you get a small adventure picked for you." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cpolygon points='60,8 106,34 60,60 14,34' fill='%23C6FF3D' stroke='%2316112B' stroke-width='6' stroke-linejoin='round'/%3E%3Cpolygon points='14,34 60,60 60,112 14,86' fill='%236B4BFF' stroke='%2316112B' stroke-width='6' stroke-linejoin='round'/%3E%3Cpolygon points='60,60 106,34 106,86 60,112' fill='%234A2FD9' stroke='%2316112B' stroke-width='6' stroke-linejoin='round'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <!-- Shared drawings -->
+  <svg width="0" height="0" class="defs" aria-hidden="true">
+    <defs>
+      <symbol id="die" viewBox="0 0 120 120">
+        <polygon points="60,8 106,34 60,60 14,34" class="die-top" stroke="#16112B" stroke-width="6" stroke-linejoin="round" />
+        <polygon points="14,34 60,60 60,112 14,86" class="die-left" stroke="#16112B" stroke-width="6" stroke-linejoin="round" />
+        <polygon points="60,60 106,34 106,86 60,112" class="die-right" stroke="#16112B" stroke-width="6" stroke-linejoin="round" />
+        <ellipse cx="60" cy="34" rx="9" ry="5" fill="#16112B" />
+        <circle cx="28" cy="57" r="5" class="die-pip" /><circle cx="46" cy="88" r="5" class="die-pip" />
+        <circle cx="72" cy="66" r="5" class="die-pip" /><circle cx="83" cy="73" r="5" class="die-pip" /><circle cx="94" cy="80" r="5" class="die-pip" />
+      </symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6" /></symbol>
+      <symbol id="i-reroll" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.5 4.5L20 16M20 20v-4h-4" /></symbol>
+      <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" /></symbol>
+      <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" /></symbol>
+      <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" /><path d="M4 21c.6-4 3.8-6.5 8-6.5s7.4 2.5 8 6.5" /></symbol>
+      <symbol id="i-trophy" viewBox="0 0 24 24"><path d="M8 4h8v5a4 4 0 0 1-8 0zM8 6H5a3 3 0 0 0 3 4M16 6h3a3 3 0 0 1-3 4M12 13v4M8 20h8" /></symbol>
+      <symbol id="i-ticket" viewBox="0 0 24 24"><path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v8a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2zM10 6v12" /></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></symbol>
+      <symbol id="i-coin" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M14.5 9.5c-.5-1-1.5-1.5-2.5-1.5-1.4 0-2.5.8-2.5 2s1.1 1.6 2.5 2 2.5.8 2.5 2-1.1 2-2.5 2c-1 0-2-.5-2.5-1.5" /></symbol>
+      <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20c.5-3.5 3.2-5.5 6.5-5.5s6 2 6.5 5.5M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.8c2 .7 3.2 2.5 3.5 5.2" /></symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24"><path d="M5 11h14v10H5zM8 11V8a4 4 0 0 1 8 0v3" /></symbol>
+      <symbol id="i-flame" viewBox="0 0 24 24"><path d="M12 2c1 4 6 6 6 11a6 6 0 0 1-12 0c0-3 2-5 3-7 .7 2 1.7 3 3 3-.7-3-1-5 0-7z" /></symbol>
+      <!-- category icons -->
+      <symbol id="c-adventure" viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7z" /></symbol>
+      <symbol id="c-creative" viewBox="0 0 24 24"><path d="M4 20l4-1 11-11-3-3L5 16zM14 7l3 3" /></symbol>
+      <symbol id="c-food" viewBox="0 0 24 24"><path d="M7 3v8M5 3v5a2 2 0 0 0 4 0V3M7 11v10M16 3c-2 0-3 3-3 6s1 4 3 4v8" /></symbol>
+      <symbol id="c-kindness" viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z" /></symbol>
+      <symbol id="c-learning" viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5zM4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5" /></symbol>
+      <symbol id="c-outdoors" viewBox="0 0 24 24"><path d="M5 19c0-9 6-14 15-14 0 9-5 15-14 15M5 19l7-7" /></symbol>
+      <symbol id="c-social" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20c.5-3.5 3.2-5.5 6.5-5.5s6 2 6.5 5.5M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.8c2 .7 3.2 2.5 3.5 5.2" /></symbol>
+      <symbol id="c-urban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M15.5 8.5l-2 5-5 2 2-5z" /></symbol>
+      <symbol id="c-wellness" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5" /></symbol>
+    </defs>
+  </svg>
+
+  <!-- ================= LANDING ================= -->
+  <div id="view-home" class="view">
+    <header class="site-header wrap">
+      <a href="#top" class="brand" data-go="home">
+        <svg class="logo" aria-hidden="true"><use href="#die" /></svg>
+        <span>Questival</span>
+      </a>
+      <nav aria-label="Main" class="site-nav">
+        <a href="#how">How it works</a>
+        <a href="#quests">Quests</a>
+        <a href="#post">By mail</a>
+        <a href="#pricing">Pricing</a>
+      </nav>
+      <div class="header-actions">
+        <button type="button" class="link-btn" id="nav-login" hidden>My quests</button>
+        <button type="button" class="btn btn-ink btn3d" data-go="quiz">Get my quest</button>
+      </div>
+    </header>
+
+    <section id="top" class="hero wrap">
+      <div class="hero-copy">
+        <div class="badge-pill"><span class="new-tag">NEW</span>A fresh quest drops every morning</div>
+        <h1>Pause the main plot. Roll a <span class="hl">side quest.</span></h1>
+        <p class="lede">Tell us what you like, how social you feel and how much time you have. Every day you get a small adventure picked for you.</p>
+        <div class="row-actions">
+          <button type="button" class="btn btn-lime btn-xl btn3d" data-go="quiz">Find my first quest <svg class="ico" aria-hidden="true"><use href="#i-arrow" /></svg></button>
+          <a href="#how" class="btn btn-white btn-lg btn3d">See how it works</a>
+        </div>
+        <ul class="ticks">
+          <li><svg class="ico" aria-hidden="true"><use href="#i-check" /></svg>Free plan forever</li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-check" /></svg>2-minute quiz</li>
+          <li><svg class="ico" aria-hidden="true"><use href="#i-check" /></svg>Cancel anytime</li>
+        </ul>
+      </div>
+
+      <div class="hero-stack" aria-label="Example quests">
+        <div class="back-card back-pink"><span class="eyebrow" id="back1-cat">SOCIAL</span><span class="back-title" id="back1-title">Talk to a stranger</span></div>
+        <div class="back-card back-lilac"><span class="eyebrow" id="back2-cat">WELLNESS</span><span class="back-title" id="back2-title">Silent walk</span></div>
+        <div class="front-wrap float-a">
+          <article class="front-card" id="hero-card">
+            <div class="fc-top">
+              <span class="cat-pill" id="hero-cat">FOOD</span>
+              <span class="mono" id="hero-code">Quest FOOD-03</span>
+            </div>
+            <div class="fc-art">
+              <svg class="die-art die-light" aria-hidden="true"><use href="#die" /></svg>
+              <span class="orb orb-pink orb-64"></span>
+            </div>
+            <h3 id="hero-title">Order the thing you can't pronounce</h3>
+            <div class="meta-row" id="hero-meta"></div>
+            <div class="fc-foot">
+              <span class="xp-chip" id="hero-xp">+40 XP</span>
+              <button type="button" class="btn btn-ink btn-sm btn3d shadow-violet" data-go="quiz">Accept quest</button>
+            </div>
+          </article>
+        </div>
+        <div class="prop prop-die float-b"><svg class="die-pink" aria-hidden="true"><use href="#die" /></svg></div>
+        <span class="orb orb-lime orb-92 prop prop-orb1 float-c"></span>
+        <div class="prop prop-streak float-a">Streak 12</div>
+        <span class="orb orb-violet orb-46 prop prop-orb2 float-b"></span>
+      </div>
+    </section>
+
+    <div class="marquee-band" aria-hidden="true">
+      <div class="marquee" id="marquee"></div>
+    </div>
+
+    <section id="how" class="section wrap">
+      <div class="section-head split">
+        <h2>Three taps from bored to booked.</h2>
+        <p>No endless lists or planning. You answer a few questions once, then quests show up every morning.</p>
+      </div>
+      <div class="steps">
+        <div class="step-card tilt">
+          <div class="step-top"><span class="icon-tile bg-lime rot-n6"><svg class="ico-lg" aria-hidden="true"><use href="#i-spark" /></svg></span><span class="step-num">01</span></div>
+          <h3>Take the vibe quiz</h3>
+          <p>Two minutes on what you enjoy, how social you feel, your budget and how much free time you have.</p>
+        </div>
+        <div class="step-card tilt">
+          <div class="step-top"><span class="icon-tile bg-pink rot-5"><svg class="ico-lg" aria-hidden="true"><use href="#i-reroll" /></svg></span><span class="step-num">02</span></div>
+          <h3>Get your daily drop</h3>
+          <p>Fresh quests land each morning, matched to your profile. Not feeling one? Reroll for a new one.</p>
+        </div>
+        <div class="step-card tilt">
+          <div class="step-top"><span class="icon-tile bg-lilac rot-n4"><svg class="ico-lg" aria-hidden="true"><use href="#i-trophy" /></svg></span><span class="step-num">03</span></div>
+          <h3>Do it, tick it, level up</h3>
+          <p>Mark the quest done, earn XP, keep your streak alive and unlock badges.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section wrap">
+      <h2 class="h2-wide">Quests that fit <span class="violet">your</span> personality, not a listicle.</h2>
+      <div class="bento">
+        <div class="tile tile-profile">
+          <div class="tp-copy">
+            <span class="eyebrow lime">YOUR QUESTER PROFILE</span>
+            <h3>The quiz builds a profile. Every quest is picked from it.</h3>
+            <p>Change your answers any time and tomorrow's quests follow.</p>
+          </div>
+          <div class="tp-card">
+            <div class="tp-class"><span class="orb orb-lime orb-56"></span><div><span class="muted-light">Class</span><strong>The Wanderer</strong></div></div>
+            <div class="trait"><div class="trait-row"><span>Curiosity</span><span>86</span></div><div class="trait-bar"><span class="fill-lime w86"></span></div></div>
+            <div class="trait"><div class="trait-row"><span>Social battery</span><span>40</span></div><div class="trait-bar"><span class="fill-pink w40"></span></div></div>
+            <div class="trait"><div class="trait-row"><span>Spontaneity</span><span>72</span></div><div class="trait-bar"><span class="fill-lilac w72"></span></div></div>
+          </div>
+        </div>
+        <div class="tile tile-streak">
+          <svg class="flame-art float-b" viewBox="0 0 120 140" aria-hidden="true"><path d="M60 6c6 26 34 38 34 74a34 34 0 0 1-68 0c0-20 12-30 18-44 4 12 10 18 16 20-4-18-6-34 0-50z" fill="#FF4D8D" stroke="#16112B" stroke-width="5" stroke-linejoin="round" /><path d="M60 64c4 12 18 18 18 34a18 18 0 0 1-36 0c0-10 6-16 10-22 2 6 6 8 8 8-2-8-2-14 0-20z" fill="#FFD23F" stroke="#16112B" stroke-width="4" stroke-linejoin="round" /></svg>
+          <span class="eyebrow">STREAKS</span>
+          <div class="big-num">12 days</div>
+          <p>Do a quest a day and watch the flame grow. Explorer and Legend keep your streak if you miss a day.</p>
+          <div class="week-mini"><span class="on">M</span><span class="on">T</span><span class="on">W</span><span class="on">T</span><span class="now">F</span><span class="todo">S</span><span class="todo">S</span></div>
+        </div>
+        <div class="tile tile-party">
+          <span class="eyebrow">LEGEND PLAN</span>
+          <div class="avatars"><span class="av bg-lime">AN</span><span class="av bg-lilac">LV</span><span class="av bg-yellow">MK</span><span class="av av-add">+</span></div>
+          <h3>Quests made for doing with friends.</h3>
+          <p>Group quests and early access to seasonal packs.</p>
+        </div>
+        <div class="tile tile-log">
+          <div class="tl-copy">
+            <span class="eyebrow violet-ink">QUEST LOG</span>
+            <h3>Every quest leaves a memory.</h3>
+            <p>Each quest you finish lands in your log with the date and the XP you earned. It turns into a list of things you'd never have done otherwise.</p>
+          </div>
+          <div class="polaroids">
+            <div class="polaroid bg-lilac rot-n8"><span>Watched the sunrise</span><small>Mon</small></div>
+            <div class="polaroid bg-yellow rot-4 up"><span>Open mic debut</span><small>Wed</small></div>
+            <div class="polaroid bg-cyan rot-n3"><span>Cooked Peruvian</span><small>Sat</small></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="post" class="wrap post-wrap">
+      <div class="post-band">
+        <div class="post-art">
+          <div class="mini-card mini-lime"><span class="eyebrow">OUTDOORS</span><span>Bike to somewhere new</span></div>
+          <div class="mini-card mini-yellow"><span class="eyebrow">CREATIVE</span><span>Open mic debut</span></div>
+          <div class="float-a envelope-wrap">
+            <svg class="envelope" viewBox="0 0 360 275" role="img" aria-label="A sealed Questival envelope with a quest card sliding out">
+              <defs><radialGradient id="seal" cx="35%" cy="30%" r="75%"><stop offset="0" stop-color="#FFFFFF" /><stop offset="0.18" stop-color="#EDFFB8" /><stop offset="0.55" stop-color="#C6FF3D" /><stop offset="1" stop-color="#5E8A00" /></radialGradient></defs>
+              <path d="M20 112 L180 10 L340 112 Z" fill="#FF8AB5" stroke="#16112B" stroke-width="5" stroke-linejoin="round" />
+              <rect x="20" y="108" width="320" height="160" rx="16" fill="#D12A6A" stroke="#16112B" stroke-width="5" />
+              <g transform="rotate(-3 180 110)">
+                <rect x="62" y="40" width="236" height="170" rx="14" fill="#FFFFFF" stroke="#16112B" stroke-width="5" />
+                <rect x="80" y="58" width="72" height="22" rx="11" fill="#FF4D8D" stroke="#16112B" stroke-width="3" />
+                <text x="116" y="74" text-anchor="middle" font-family="Inter, sans-serif" font-weight="800" font-size="11" fill="#16112B">KINDNESS</text>
+                <text x="80" y="108" font-family="Bricolage Grotesque, sans-serif" font-weight="800" font-size="20" fill="#16112B" id="env-line1">Call someone</text>
+                <text x="80" y="132" font-family="Bricolage Grotesque, sans-serif" font-weight="800" font-size="20" fill="#16112B" id="env-line2">you miss</text>
+                <rect x="244" y="56" width="38" height="38" rx="6" fill="none" stroke="#16112B" stroke-width="3" stroke-dasharray="5 4" />
+              </g>
+              <path d="M20 126 L180 206 L340 126 L340 252 A16 16 0 0 1 324 268 L36 268 A16 16 0 0 1 20 252 Z" fill="#FF4D8D" stroke="#16112B" stroke-width="5" stroke-linejoin="round" />
+              <path d="M26 262 L132 182 M334 262 L228 182" stroke="#16112B" stroke-width="4" stroke-linecap="round" />
+              <circle cx="180" cy="204" r="26" fill="url(#seal)" stroke="#16112B" stroke-width="4" />
+              <path d="M180 190 l3.6 10.4 10.4 3.6-10.4 3.6-3.6 10.4-3.6-10.4-10.4-3.6 10.4-3.6z" fill="#16112B" />
+              <rect x="276" y="214" width="44" height="40" rx="4" fill="#FFD23F" stroke="#16112B" stroke-width="3" stroke-dasharray="4 3" />
+            </svg>
+          </div>
+        </div>
+        <div class="post-copy">
+          <span class="dark-pill">NEW · QUEST POST</span>
+          <h2>Side quests, by actual mail.</h2>
+          <p>Once a month a sealed envelope lands in your mailbox with printed quest cards picked from your profile. No screen needed to start.</p>
+          <div class="post-facts">
+            <div class="fact"><strong>1st</strong><span>Your envelope arrives with <b class="js-cards">4</b> quest cards</span></div>
+            <div class="fact"><strong>Weekly</strong><span>Open one card a week. No peeking ahead.</span></div>
+            <div class="fact"><strong>Scan</strong><span>QR on each card logs XP in the app</span></div>
+          </div>
+          <div class="row-actions">
+            <a href="#pricing" class="btn btn-pink btn-xl btn3d">Add letters to my plan <svg class="ico" aria-hidden="true"><use href="#i-arrow" /></svg></a>
+            <span class="post-note">Works with any plan · Skip any month</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quests" class="section wrap">
+      <div class="section-head split">
+        <h2>A taste of this week's drops</h2>
+        <div class="filters" role="group" aria-label="Filter quests" id="gallery-filters"></div>
+      </div>
+      <div class="gallery" id="gallery"></div>
+    </section>
+
+    <section id="pricing" class="section wrap">
+      <div class="section-head center">
+        <h2>Pick your quest pass</h2>
+        <p>Start free. Upgrade when one quest a day isn't enough.</p>
+      </div>
+      <div class="pricing" id="pricing-cards"></div>
+
+      <div class="addon-bar">
+        <svg class="addon-env" viewBox="0 0 360 275" aria-hidden="true"><path d="M20 126 L180 206 L340 126 L340 252 A16 16 0 0 1 324 268 L36 268 A16 16 0 0 1 20 252 Z" fill="#FF4D8D" stroke="#FFFFFF" stroke-width="10" stroke-linejoin="round" /><path d="M20 112 L180 10 L340 112" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linejoin="round" /><rect x="20" y="108" width="320" height="160" rx="16" fill="none" stroke="#FFFFFF" stroke-width="10" /><circle cx="180" cy="204" r="30" fill="#C6FF3D" stroke="#16112B" stroke-width="6" /></svg>
+        <div class="addon-copy">
+          <div class="addon-title"><span>Quest Post</span><span class="addon-tag">ADD-ON · ANY PLAN</span></div>
+          <span class="addon-desc"><span class="js-cards">4</span> printed quest cards in a sealed envelope every month, matched to your profile. Scan each card to log it in the app.</span>
+        </div>
+        <div class="addon-price"><strong id="addon-price">+$3.99</strong><span>/ month, shipping incl.</span></div>
+        <button type="button" class="btn btn-pink btn-md btn3d shadow-lime" id="addon-cta">Get letters</button>
+      </div>
+    </section>
+
+    <section class="wrap final-wrap">
+      <div class="final-cta">
+        <h2>Your next good story is <span class="lime-text">one quest</span> away.</h2>
+        <p>Take the quiz and get your first quest in two minutes. Free.</p>
+        <button type="button" class="btn btn-lime btn-xl btn3d shadow-pink" data-go="quiz">Roll my first quest <svg class="ico" aria-hidden="true"><use href="#i-arrow" /></svg></button>
+        <svg class="final-die float-b" aria-hidden="true"><use href="#die" /></svg>
+        <span class="orb orb-pink orb-80 final-orb float-c"></span>
+      </div>
+    </section>
+
+    <footer class="site-footer wrap">
+      <span class="footer-brand">Questival</span>
+      <nav aria-label="Footer"><a href="#how">How it works</a><a href="#quests">Quests</a><a href="#pricing">Pricing</a></nav>
+      <span>Quests are suggestions. Use your judgement and stay safe.</span>
+    </footer>
+  </div>
+
+  <!-- ================= QUIZ ================= -->
+  <div id="view-quiz" class="view" hidden>
+    <header class="site-header wrap">
+      <a href="#top" class="brand" data-go="home">
+        <svg class="logo" aria-hidden="true"><use href="#die" /></svg>
+        <span>Questival</span>
+      </a>
+      <div class="quiz-progress">
+        <div class="qp-row"><span>Profile built</span><span id="qp-pct">0%</span></div>
+        <div class="qp-bar"><span id="qp-fill"></span></div>
+      </div>
+      <button type="button" class="link-btn" id="quiz-exit">Save &amp; exit</button>
+    </header>
+
+    <main class="wrap quiz-main">
+      <div class="quiz-head">
+        <span class="dark-pill" id="quiz-kicker">2-MINUTE VIBE QUIZ</span>
+        <h1 id="quiz-title">Build your quester profile</h1>
+        <p>Pick what sounds fun. Your card updates as you go.</p>
+      </div>
+
+      <div class="quiz-grid">
+        <form class="quiz-questions" id="quiz-form" autocomplete="off">
+          <fieldset class="q-card">
+            <legend class="q-legend"><span class="q-num bg-lime">1</span>What sounds fun? <span class="q-hint">Pick any</span></legend>
+            <div class="pills" id="q-interests"></div>
+          </fieldset>
+
+          <div class="q-card">
+            <label for="q-social" class="q-legend"><span class="q-num bg-pink">2</span>How full is your social battery?</label>
+            <input id="q-social" name="social" type="range" min="0" max="100" value="50" />
+            <div class="range-labels"><span>Just me, please</span><span class="range-value" id="q-social-label">Flexible</span><span>Bring the crowd</span></div>
+          </div>
+
+          <div class="q-pair">
+            <fieldset class="q-card">
+              <legend class="q-legend q-legend-sm"><span class="q-num bg-lilac">3</span>Time per quest</legend>
+              <div class="pills" id="q-time"></div>
+            </fieldset>
+            <fieldset class="q-card">
+              <legend class="q-legend q-legend-sm"><span class="q-num bg-yellow">4</span>Budget</legend>
+              <div class="pills" id="q-budget"></div>
+            </fieldset>
+          </div>
+
+          <fieldset class="q-card">
+            <legend class="q-legend q-legend-sm"><span class="q-num bg-cyan">5</span>How far outside your comfort zone?</legend>
+            <div class="bold-grid" id="q-bold"></div>
+          </fieldset>
+
+          <fieldset class="q-card">
+            <legend class="q-legend q-legend-sm"><span class="q-num bg-orange">6</span>How much energy do you usually have?</legend>
+            <div class="pills" id="q-energy"></div>
+          </fieldset>
+
+          <fieldset class="q-card">
+            <legend class="q-legend q-legend-sm"><span class="q-num bg-pink">7</span>How should quests reach you?<span class="new-badge">NEW</span></legend>
+            <div class="bold-grid delivery-grid" id="q-delivery"></div>
+            <div class="letter-note" id="letter-note" hidden>
+              <svg class="letter-env" viewBox="0 0 360 275" aria-hidden="true"><path d="M20 126 L180 206 L340 126 L340 252 A16 16 0 0 1 324 268 L36 268 A16 16 0 0 1 20 252 Z" fill="#FF4D8D" stroke="#16112B" stroke-width="14" stroke-linejoin="round" /><rect x="20" y="108" width="320" height="160" rx="16" fill="none" stroke="#16112B" stroke-width="14" /><path d="M20 112 L180 10 L340 112" fill="none" stroke="#16112B" stroke-width="14" stroke-linejoin="round" /></svg>
+              <span>Your first envelope ships on the 1st. We'll ask for your mailing address before it goes out.</span>
+            </div>
+          </fieldset>
+        </form>
+
+        <aside class="quiz-aside" aria-label="Your quester card">
+          <div class="float-a">
+            <div class="quester-card">
+              <div class="qc-top"><span class="eyebrow lime">QUESTER CARD</span><span class="mono light" id="qc-level">LVL 1</span></div>
+              <div class="qc-who">
+                <span class="orb orb-88" id="qc-orb"></span>
+                <div><span class="muted-light">You're</span><strong id="qc-class">The Rookie</strong><span class="lime-text small-strong" id="qc-style">Flexible</span></div>
+              </div>
+              <div class="qc-traits" id="qc-traits"></div>
+              <div class="qc-tags" id="qc-tags"></div>
+            </div>
+          </div>
+          <div class="sample-card">
+            <span class="eyebrow violet-ink">A QUEST YOU MIGHT GET</span>
+            <div class="sample-title" id="qc-sample">Pick a vibe to see a sample quest</div>
+            <div class="sample-note"><svg class="ico" aria-hidden="true"><use href="#i-lock" /></svg><span id="qc-sample-note">Unlocks when you finish the quiz</span></div>
+          </div>
+          <button type="button" class="btn btn-lime btn-xl btn3d btn-block" id="quiz-submit">Reveal my quests <svg class="ico" aria-hidden="true"><use href="#i-arrow" /></svg></button>
+          <p class="aside-note">You can retake the quiz any time from your profile.</p>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <!-- ================= DASHBOARD ================= -->
+  <div id="view-dashboard" class="view dash" hidden>
+    <nav aria-label="App" class="sidebar">
+      <a href="#top" class="brand brand-light" data-go="home">
+        <svg class="logo logo-sm" aria-hidden="true"><use href="#die" /></svg>
+        <span>Questival</span>
+      </a>
+      <div class="side-links">
+        <a href="#today" class="side-link active" aria-current="page"><svg class="ico" aria-hidden="true"><use href="#i-spark" /></svg>Today</a>
+        <a href="#log" class="side-link"><svg class="ico" aria-hidden="true"><use href="#i-list" /></svg>Quest log</a>
+        <a href="#badges" class="side-link"><svg class="ico" aria-hidden="true"><use href="#i-trophy" /></svg>Badges</a>
+        <button type="button" class="side-link" id="side-profile"><svg class="ico" aria-hidden="true"><use href="#i-user" /></svg>Profile</button>
+        <button type="button" class="side-link" id="side-signout"><svg class="ico" aria-hidden="true"><use href="#i-ticket" /></svg>Sign out</button>
+      </div>
+      <div class="side-promo" id="side-promo">
+        <span class="orb orb-lime orb-70 promo-orb"></span>
+        <span class="eyebrow" id="promo-kicker">EXPLORER PASS</span>
+        <span class="promo-title" id="promo-title">3 quests a day and rerolls</span>
+        <button type="button" class="btn btn-ink btn-sm btn3d shadow-violet" id="promo-btn">Upgrade</button>
+      </div>
+    </nav>
+
+    <main id="today" class="dash-main">
+      <div class="dash-top">
+        <a href="#top" class="brand mobile-brand" data-go="home" aria-label="Questival home"><svg class="logo logo-sm" aria-hidden="true"><use href="#die" /></svg></a>
+        <div>
+          <div class="dash-date" id="dash-date"></div>
+          <h1 id="dash-greeting"></h1>
+        </div>
+        <div class="dash-pills">
+          <span class="pill-stat"><svg class="ico flame" aria-hidden="true"><use href="#i-flame" /></svg><span id="dash-streak">0-day streak</span></span>
+          <span class="pill-stat bg-lime" id="dash-xp">0 XP</span>
+        </div>
+      </div>
+
+      <div class="dash-row">
+        <section aria-label="Today's quest" class="drop-panel">
+          <div class="drop-head">
+            <span class="drop-title">Today's drop</span>
+            <span class="status-pill" id="drop-status">NEW</span>
+          </div>
+          <div class="drop-stage" id="drop-stage"></div>
+        </section>
+
+        <div class="side-stats">
+          <div class="countdown">
+            <span class="eyebrow lime">NEXT DROP IN</span>
+            <div class="cd-boxes">
+              <div class="cd-box"><span class="cd-num" id="cd-h">00</span><span class="cd-unit">hrs</span></div>
+              <div class="cd-box"><span class="cd-num" id="cd-m">00</span><span class="cd-unit">min</span></div>
+              <div class="cd-box"><span class="cd-num pink-text" id="cd-s">00</span><span class="cd-unit">sec</span></div>
+            </div>
+            <span class="cd-note" id="cd-note">New quests land at midnight UTC.</span>
+          </div>
+
+          <div class="level-card">
+            <div class="ring" id="level-ring"><div class="ring-inner"><span>LVL</span><strong id="level-num">1</strong></div></div>
+            <div class="level-copy">
+              <strong id="level-next">100 XP to level 2</strong>
+              <span id="level-sub">Every quest earns 20 to 60 XP.</span>
+            </div>
+          </div>
+
+          <div class="plan-card" id="plan-card">
+            <span class="eyebrow">YOUR PLAN</span>
+            <strong class="plan-card-name" id="plan-name">Wanderer</strong>
+            <span id="plan-desc">1 quest a day</span>
+            <button type="button" class="btn btn-white btn-sm btn3d" id="plan-change">Change plan</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="dash-row">
+        <section aria-label="Up next" class="panel panel-wide">
+          <div class="panel-head">
+            <h2>Up next in your deck</h2>
+            <span class="panel-note" id="deck-note"></span>
+          </div>
+          <div class="deck" id="deck"></div>
+        </section>
+
+        <section id="badges" aria-label="Badges" class="panel">
+          <h2>Badges</h2>
+          <div class="badges" id="badge-grid"></div>
+        </section>
+      </div>
+
+      <section id="log" aria-label="Quest log" class="panel">
+        <div class="panel-head"><h2>Quest log</h2><span class="panel-note" id="log-note"></span></div>
+        <ol class="log-list" id="log-list"></ol>
+      </section>
+    </main>
+
+    <nav aria-label="App" class="tabbar">
+      <a href="#today" class="tab active" aria-current="page"><svg class="ico" aria-hidden="true"><use href="#i-spark" /></svg>Today</a>
+      <a href="#log" class="tab"><svg class="ico" aria-hidden="true"><use href="#i-list" /></svg>Log</a>
+      <a href="#badges" class="tab"><svg class="ico" aria-hidden="true"><use href="#i-trophy" /></svg>Badges</a>
+      <button type="button" class="tab" id="tab-profile"><svg class="ico" aria-hidden="true"><use href="#i-user" /></svg>Profile</button>
+    </nav>
+  </div>
+
+  <!-- ================= DIALOGS ================= -->
+  <dialog id="signup" aria-labelledby="signup-title">
+    <form id="signup-form" class="dialog-body">
+      <h2 id="signup-title">Save your quester card</h2>
+      <p class="dialog-note">Pick a pass and tell us what to call you. This is a demo, so no card is needed and nothing is charged.</p>
+      <fieldset class="plan-pick" id="signup-plans">
+        <legend class="sr-only">Plan</legend>
+      </fieldset>
+      <label for="signup-name">Name<input name="name" id="signup-name" required maxlength="80" autocomplete="given-name" /></label>
+      <label for="signup-email">Email <span class="optional">optional</span><input name="email" id="signup-email" type="email" maxlength="200" autocomplete="email" /></label>
+      <p class="error" id="signup-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-white btn-md btn3d" id="signup-cancel">Back</button>
+        <button type="submit" class="btn btn-lime btn-md btn3d" id="signup-submit">Reveal my quests</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="plans-dialog" aria-labelledby="plans-dialog-title">
+    <div class="dialog-body">
+      <h2 id="plans-dialog-title">Change your pass</h2>
+      <div class="plan-pick" id="plans-dialog-list"></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-white btn-md btn3d" id="plans-dialog-close">Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
