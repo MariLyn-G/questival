@@ -17,6 +17,7 @@ services:
       WEB_CONCURRENCY: 2     # Node workers per replica
       PG_POOL_MAX: 10        # per worker
       RATE_LIMIT_MAX: 1200   # per IP per minute, shared via Redis
+      TRUST_PROXY: 1         # one proxy (nginx) in front; take the IP it appends
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_started }

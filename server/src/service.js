@@ -32,8 +32,11 @@ export function createService({ db, cache, now = () => new Date() }) {
     return user;
   }
 
-  async function buildDaily(user, day, rerolls = 0, keep = [], avoid = []) {
+  // `keep` defaults to the quests completed today according to the database,
+  // so a lost or deleted cache entry can't hand out a fresh daily allowance.
+  async function buildDaily(user, day, rerolls = 0, keep = null, avoid = []) {
     const plan = PLANS[user.plan] ?? PLANS.free;
+    keep ??= await db.completedOnDay(user.id, day);
     const done = await db.completedIds(user.id);
     const exclude = new Set([...done, ...avoid, ...keep]);
     const fresh = recommend(user.preferences, {
@@ -68,6 +71,15 @@ export function createService({ db, cache, now = () => new Date() }) {
     };
   }
 
+  // Re-pick today's open quests after a preference or plan change. Completed
+  // quests and the reroll count carry over, otherwise each change would reset
+  // the daily quest and reroll limits.
+  async function repickDaily(user, day = todayKey(now())) {
+    const current = await cache.get(dailyKey(user.id, day));
+    const daily = await buildDaily(user, day, current?.rerolls ?? 0);
+    await cache.set(dailyKey(user.id, day), daily, DAILY_TTL);
+  }
+
   async function getDaily(user, day = todayKey(now())) {
     let daily = await cache.get(dailyKey(user.id, day));
     if (!daily) {
@@ -98,8 +110,8 @@ export function createService({ db, cache, now = () => new Date() }) {
     async updatePreferences(id, rawPrefs) {
       await getUser(id);
       const user = await db.updateUser(id, { preferences: normalisePreferences(rawPrefs) });
-      // New preferences mean today's quests should be re-picked.
-      await cache.del(dailyKey(id, todayKey(now())));
+      // New preferences mean today's open quests should be re-picked.
+      await repickDaily(user);
       return writeUser(user);
     },
 
@@ -109,7 +121,7 @@ export function createService({ db, cache, now = () => new Date() }) {
       // Payment would be captured here (e.g. Stripe Checkout + webhook)
       // before the plan is switched.
       const user = await db.updateUser(id, { plan });
-      await cache.del(dailyKey(id, todayKey(now())));
+      await repickDaily(user);
       return writeUser(user);
     },
 
@@ -138,8 +150,10 @@ export function createService({ db, cache, now = () => new Date() }) {
       const daily = await getDaily(user, day);
       if (!daily.quests.some((q) => q.id === questId)) throw new HttpError(400, 'That quest is not on today\'s list');
       const quest = QUEST_BY_ID.get(questId);
-      const result = await db.completeQuest(id, questId, quest.xp, day);
+      const plan = PLANS[user.plan] ?? PLANS.free;
+      const result = await db.completeQuest(id, questId, quest.xp, day, plan.questsPerDay);
       if (!result) throw new HttpError(404, 'User not found');
+      if (result.limitReached) throw new HttpError(403, 'Daily quest limit reached');
       if (!daily.completed.includes(questId)) {
         daily.completed.push(questId);
         await cache.set(dailyKey(id, day), daily, DAILY_TTL);

@@ -81,17 +81,21 @@ class MemoryDb {
   async completedIds(userId) {
     return new Set(this.completions.get(userId)?.keys() ?? []);
   }
+  async completedOnDay(userId, day) {
+    return [...(this.completions.get(userId)?.values() ?? [])].filter((c) => c.day === day).map((c) => c.questId);
+  }
   async listCompletions(userId, limit = 50) {
     return [...(this.completions.get(userId)?.values() ?? [])]
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, limit);
   }
-  async completeQuest(userId, questId, xp, day) {
+  async completeQuest(userId, questId, xp, day, maxPerDay = Infinity) {
     const u = this.users.get(userId);
     if (!u) return null;
     let m = this.completions.get(userId);
     if (!m) this.completions.set(userId, (m = new Map()));
     if (m.has(questId)) return { user: structuredClone(u), alreadyDone: true };
+    if ([...m.values()].filter((c) => c.day === day).length >= maxPerDay) return { user: structuredClone(u), limitReached: true };
     m.set(questId, { questId, day, createdAt: new Date().toISOString() });
     u.streak = nextStreak(u, day);
     u.lastCompletedDay = day;
@@ -164,6 +168,10 @@ class PostgresDb {
     const { rows } = await this.pool.query('SELECT quest_id FROM completions WHERE user_id = $1', [userId]);
     return new Set(rows.map((r) => r.quest_id));
   }
+  async completedOnDay(userId, day) {
+    const { rows } = await this.pool.query('SELECT quest_id FROM completions WHERE user_id = $1 AND day = $2', [userId, day]);
+    return rows.map((r) => r.quest_id);
+  }
   async listCompletions(userId, limit = 50) {
     const { rows } = await this.pool.query(
       'SELECT quest_id, day, created_at FROM completions WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2',
@@ -171,7 +179,7 @@ class PostgresDb {
     );
     return rows.map((r) => ({ questId: r.quest_id, day: r.day.toISOString().slice(0, 10), createdAt: r.created_at.toISOString() }));
   }
-  async completeQuest(userId, questId, xp, day) {
+  async completeQuest(userId, questId, xp, day, maxPerDay = Infinity) {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -188,6 +196,15 @@ class PostgresDb {
       if (ins.rowCount === 0) {
         await client.query('ROLLBACK');
         return { user, alreadyDone: true };
+      }
+      // The user row is locked FOR UPDATE, so parallel requests can't both pass this check.
+      const { rows: [{ n }] } = await client.query(
+        'SELECT count(*)::int AS n FROM completions WHERE user_id = $1 AND day = $2',
+        [userId, day],
+      );
+      if (n > maxPerDay) {
+        await client.query('ROLLBACK');
+        return { user, limitReached: true };
       }
       const { rows } = await client.query(
         'UPDATE users SET xp = xp + $2, streak = $3, last_completed_day = $4 WHERE id = $1 RETURNING *',
