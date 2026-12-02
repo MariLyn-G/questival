@@ -2,9 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildApp, parseTrustProxy } from '../src/app.js';
 import { recommend, normalisePreferences } from '../src/engine/recommend.js';
+import { createCache } from '../src/store/cache.js';
 
 const app = await buildApp({ logger: false, rateLimitMax: 0, serveStatic: false });
 test.after(() => app.close());
+
+// Unique per run, so the suite can be re-run against the same database.
+const email = `ana+${Date.now()}@example.test`;
 
 const json = async (method, url, payload) => {
   const res = await app.inject({ method, url, payload });
@@ -47,7 +51,7 @@ test('validation rejects bad input', async () => {
 test('subscribe, daily quests, complete, reroll, plan change', async () => {
   const sub = await json('POST', '/api/subscriptions', {
     name: 'Ana',
-    email: 'ana@example.test',
+    email,
     preferences: { interests: ['creative', 'social'], traits: ['curious'], budget: 2, minutes: 240, delivery: 'app+letters' },
   });
   assert.equal(sub.status, 201);
@@ -57,7 +61,7 @@ test('subscribe, daily quests, complete, reroll, plan change', async () => {
   const badDelivery = await json('PUT', `/api/users/${id}/preferences`, { delivery: 'pigeon' });
   assert.equal(badDelivery.status, 400);
 
-  const dup = await json('POST', '/api/subscriptions', { name: 'Ana2', email: 'ana@example.test' });
+  const dup = await json('POST', '/api/subscriptions', { name: 'Ana2', email });
   assert.equal(dup.status, 409);
 
   const today = await json('GET', `/api/users/${id}/quests/today`);
@@ -143,7 +147,8 @@ test('X-Forwarded-For is ignored unless a proxy is trusted', async () => {
   assert.equal(parseTrustProxy('1'), 1);
   assert.throws(() => parseTrustProxy('true'));
 
-  const limited = await buildApp({ logger: false, rateLimitMax: 3, serveStatic: false, trustProxy: false });
+  // Own in-memory counter, so a shared Redis from an earlier run can't skew it.
+  const limited = await buildApp({ logger: false, rateLimitMax: 3, serveStatic: false, trustProxy: false, cache: createCache(null) });
   try {
     const codes = [];
     for (let i = 0; i < 5; i++) {

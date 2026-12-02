@@ -64,6 +64,7 @@ export default async function api(app, { service }) {
           email: { type: 'string', format: 'email', maxLength: 200 },
           plan: planId,
           preferences,
+          timeZone: { type: 'string', minLength: 1, maxLength: 64 },
         },
       },
     },
@@ -87,6 +88,13 @@ export default async function api(app, { service }) {
     schema: { params: userIdParams, body: { type: 'object', required: ['plan'], properties: { plan: planId } } },
   }, async (req) => service.changePlan(req.params.id, req.body.plan));
 
+  app.put('/users/:id/timezone', {
+    schema: {
+      params: userIdParams,
+      body: { type: 'object', required: ['timeZone'], additionalProperties: false, properties: { timeZone: { type: 'string', minLength: 1, maxLength: 64 } } },
+    },
+  }, async (req) => service.changeTimeZone(req.params.id, req.body.timeZone));
+
   app.get('/users/:id/quests/today', { schema: { params: userIdParams } }, async (req) => service.todaysQuests(req.params.id));
 
   app.post('/users/:id/quests/reroll', { schema: { params: userIdParams } }, async (req) => service.reroll(req.params.id));
@@ -98,8 +106,14 @@ export default async function api(app, { service }) {
         required: ['id', 'questId'],
         properties: { id: { type: 'string', format: 'uuid' }, questId: { type: 'string', maxLength: 20 } },
       },
+      // Optional: a short note about how it went, shown in the quest log.
+      body: {
+        type: ['object', 'null'],
+        additionalProperties: false,
+        properties: { note: { type: 'string', maxLength: 500 } },
+      },
     },
-  }, async (req) => service.complete(req.params.id, req.params.questId));
+  }, async (req) => service.complete(req.params.id, req.params.questId, req.body?.note ?? null));
 
   app.get('/users/:id/history', { schema: { params: userIdParams } }, async (req) => service.history(req.params.id));
 }

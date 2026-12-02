@@ -63,6 +63,8 @@ npm run dev         # http://localhost:3000  (in-memory storage, one worker)
 npm test
 ```
 
+CI (`.github/workflows/test.yml`) runs the suite twice: in memory, and against Postgres and Redis. To do the second locally, set `DATABASE_URL` and `REDIS_URL` before `npm test`.
+
 ### Production-like stack
 
 ```bash
@@ -89,13 +91,14 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | GET | `/api/plans` | Subscription plans |
 | GET | `/api/quests` | Full quest catalogue |
 | POST | `/api/recommendations` | Anonymous preview `{ preferences, count }` |
-| POST | `/api/subscriptions` | Subscribe `{ name, email?, plan?, preferences }` |
+| POST | `/api/subscriptions` | Subscribe `{ name, email?, plan?, preferences, timeZone? }` (IANA name, default UTC) |
 | GET | `/api/users/:id` | Profile, XP, streak |
 | PUT | `/api/users/:id/preferences` | Update preferences (re-picks today's quests) |
 | PUT | `/api/users/:id/plan` | Change plan |
+| PUT | `/api/users/:id/timezone` | Change time zone `{ timeZone }`, once every 7 days |
 | GET | `/api/users/:id/quests/today` | Today's personalised quests |
 | POST | `/api/users/:id/quests/reroll` | Reroll unfinished quests (paid plans) |
-| POST | `/api/users/:id/quests/:questId/complete` | Complete a quest, earn XP |
+| POST | `/api/users/:id/quests/:questId/complete` | Complete a quest, earn XP. Optional body `{ note }` (max 500 chars) |
 | GET | `/api/users/:id/history` | Completed quests |
 | GET | `/healthz`, `/readyz` | Liveness and readiness (checks DB and Redis) |
 
@@ -108,7 +111,14 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 1. **Hard filters**: over budget, too long, a group quest for a solo user, or the wrong setting means the quest is never shown.
 2. **Scoring**: interest match (+3). Trait boosts on categories and tags (for example, `foodie` boosts food and cooking). Distance from the preferred energy level, where overshooting costs more than undershooting. Boldness rewards a match or one notch of stretch. Small bonuses for social and setting fit, and for making good use of the available time.
 3. **Variety**: a small seeded random jitter, so picks change day to day but stay the same within a day.
-4. **Diversity**: at most one quest per category until the list is full. Quests a user has already completed are excluded.
+4. **Diversity**: at most one quest per category until the list is full.
+5. **Repeats**: quests the user has never done come first. Once those run out, quests done 60+ days ago come back, then 21+, then 7+. A quest never repeats within 7 days.
+
+## Days, limits and streaks
+
+- A user's day is their local calendar date (`users.time_zone`), so quests drop and streaks roll over at their midnight. The time zone can change once every 7 days, otherwise switching between UTC+14 and UTC-12 would give two days of quests at once.
+- The plan's daily quest limit is enforced when a quest is completed, in the same transaction that locks the user row.
+- Explorer and Legend have streak protection: one missed day per 7 days doesn't break the streak. The API returns the current streak, which is 0 once a day is missed without cover.
 
 Each card explains why it was picked, for example "You're into food" or "Fits your curious side".
 
@@ -119,4 +129,3 @@ Each card explains why it was picked, for example "You're into food" or "Fits yo
 - **Delivery**: a daily email or push job (queue + worker) that sends each subscriber's quests in the morning.
 - **Catalogue**: move quests to Postgres with an admin UI, and add seasonal or location-aware quests.
 - **Learning**: feed completions and skips back into per-user tag weights.
-- **Postgres path**: covered by the code but not yet exercised in CI. Add an integration test job with Postgres and Redis services.

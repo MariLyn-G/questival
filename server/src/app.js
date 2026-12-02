@@ -32,6 +32,7 @@ export async function buildApp({
   rateLimitMax = Number(process.env.RATE_LIMIT_MAX ?? 1200),
   serveStatic = process.env.SERVE_STATIC !== 'false',
   trustProxy = parseTrustProxy(process.env.TRUST_PROXY),
+  now, // clock override for tests
 } = {}) {
   const app = Fastify({
     logger,
@@ -40,7 +41,7 @@ export async function buildApp({
   });
 
   await db.init();
-  const service = createService({ db, cache });
+  const service = createService({ db, cache, ...(now ? { now } : {}) });
 
   await app.register(helmet, {
     contentSecurityPolicy: {

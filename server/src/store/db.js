@@ -3,7 +3,10 @@
 
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
+import { nextStreak } from '../engine/recommend.js';
 
+// Idempotent: safe to run on every start and on databases created by older
+// versions. Workers run it under an advisory lock so they don't race.
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
   id                 uuid PRIMARY KEY,
@@ -16,34 +19,38 @@ CREATE TABLE IF NOT EXISTS users (
   last_completed_day date,
   created_at         timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE users ADD COLUMN IF NOT EXISTS time_zone text NOT NULL DEFAULT 'UTC';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS time_zone_changed_at timestamptz;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_freeze_day date;
+
 CREATE TABLE IF NOT EXISTS completions (
   user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   quest_id   text NOT NULL,
   day        date NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY (user_id, quest_id)
+  PRIMARY KEY (user_id, quest_id, day)
 );
+ALTER TABLE completions ADD COLUMN IF NOT EXISTS note text;
+-- Older databases keyed completions on (user_id, quest_id), which blocks repeats.
+DO $$
+BEGIN
+  IF (SELECT array_length(conkey, 1) FROM pg_constraint WHERE conname = 'completions_pkey') = 2 THEN
+    ALTER TABLE completions DROP CONSTRAINT completions_pkey;
+    ALTER TABLE completions ADD PRIMARY KEY (user_id, quest_id, day);
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS completions_user_recent ON completions (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS completions_user_day ON completions (user_id, day);
 `;
 
-function dayDiff(a, b) {
-  return Math.round((Date.parse(b) - Date.parse(a)) / 86_400_000);
-}
-
-function nextStreak(user, day) {
-  if (!user.lastCompletedDay) return 1;
-  const d = dayDiff(user.lastCompletedDay, day);
-  if (d === 0) return user.streak;
-  if (d === 1) return user.streak + 1;
-  return 1;
-}
-
 export class EmailTakenError extends Error {}
+
+const USER_DEFAULTS = { plan: 'free', xp: 0, streak: 0, lastCompletedDay: null, streakFreezeDay: null, timeZoneChangedAt: null };
 
 class MemoryDb {
   users = new Map();
   emails = new Map();
-  completions = new Map(); // userId -> Map(questId -> {questId, day, createdAt})
+  completions = new Map(); // userId -> [{ questId, day, note, createdAt }]
 
   async init() {}
   async close() {}
@@ -51,17 +58,15 @@ class MemoryDb {
     return true;
   }
 
-  async createUser({ name, email, preferences }) {
+  async createUser({ name, email, preferences, timeZone = 'UTC' }) {
     if (email && this.emails.has(email)) throw new EmailTakenError();
     const user = {
       id: randomUUID(),
       name,
       email: email ?? null,
       preferences,
-      plan: 'free',
-      xp: 0,
-      streak: 0,
-      lastCompletedDay: null,
+      timeZone,
+      ...USER_DEFAULTS,
       createdAt: new Date().toISOString(),
     };
     this.users.set(user.id, user);
@@ -78,31 +83,39 @@ class MemoryDb {
     Object.assign(u, patch);
     return structuredClone(u);
   }
-  async completedIds(userId) {
-    return new Set(this.completions.get(userId)?.keys() ?? []);
+  #rows(userId) {
+    return this.completions.get(userId) ?? [];
+  }
+  async lastDoneDays(userId) {
+    const m = new Map();
+    for (const c of this.#rows(userId)) if (!m.has(c.questId) || m.get(c.questId) < c.day) m.set(c.questId, c.day);
+    return m;
   }
   async completedOnDay(userId, day) {
-    return [...(this.completions.get(userId)?.values() ?? [])].filter((c) => c.day === day).map((c) => c.questId);
+    return this.#rows(userId).filter((c) => c.day === day).map((c) => c.questId);
   }
   async listCompletions(userId, limit = 50) {
-    return [...(this.completions.get(userId)?.values() ?? [])]
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, limit);
+    return this.#rows(userId)
+      .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit)
+      .map((c) => ({ ...c }));
   }
-  async completeQuest(userId, questId, xp, day, maxPerDay = Infinity) {
+  async completeQuest(userId, questId, xp, day, { maxPerDay = Infinity, protection = false, note = null } = {}) {
     const u = this.users.get(userId);
     if (!u) return null;
-    let m = this.completions.get(userId);
-    if (!m) this.completions.set(userId, (m = new Map()));
-    if (m.has(questId)) return { user: structuredClone(u), alreadyDone: true };
-    if ([...m.values()].filter((c) => c.day === day).length >= maxPerDay) return { user: structuredClone(u), limitReached: true };
-    m.set(questId, { questId, day, createdAt: new Date().toISOString() });
-    u.streak = nextStreak(u, day);
-    u.lastCompletedDay = day;
-    u.xp += xp;
+    let rows = this.completions.get(userId);
+    if (!rows) this.completions.set(userId, (rows = []));
+    if (rows.some((c) => c.questId === questId && c.day === day)) return { user: structuredClone(u), alreadyDone: true };
+    if (rows.filter((c) => c.day === day).length >= maxPerDay) return { user: structuredClone(u), limitReached: true };
+    rows.push({ questId, day, note, createdAt: new Date().toISOString() });
+    const { streak, freezeDay } = nextStreak(u, day, protection);
+    Object.assign(u, { streak, streakFreezeDay: freezeDay, xp: u.xp + xp });
+    if (!u.lastCompletedDay || u.lastCompletedDay < day) u.lastCompletedDay = day;
     return { user: structuredClone(u), alreadyDone: false };
   }
 }
+
+const isoDay = (d) => (d ? d.toISOString().slice(0, 10) : null);
 
 const rowToUser = (r) =>
   r && {
@@ -110,10 +123,13 @@ const rowToUser = (r) =>
     name: r.name,
     email: r.email,
     preferences: r.preferences,
+    timeZone: r.time_zone,
+    timeZoneChangedAt: r.time_zone_changed_at ? r.time_zone_changed_at.toISOString() : null,
     plan: r.plan,
     xp: r.xp,
     streak: r.streak,
-    lastCompletedDay: r.last_completed_day ? r.last_completed_day.toISOString().slice(0, 10) : null,
+    lastCompletedDay: isoDay(r.last_completed_day),
+    streakFreezeDay: isoDay(r.streak_freeze_day),
     createdAt: r.created_at.toISOString(),
   };
 
@@ -125,7 +141,14 @@ class PostgresDb {
     pg.types.setTypeParser(1082, (v) => new Date(`${v}T00:00:00Z`)); // date
   }
   async init() {
-    await this.pool.query(SCHEMA);
+    const client = await this.pool.connect();
+    try {
+      await client.query('SELECT pg_advisory_lock(727001)');
+      await client.query(SCHEMA);
+    } finally {
+      await client.query('SELECT pg_advisory_unlock(727001)').catch(() => {});
+      client.release();
+    }
   }
   async close() {
     await this.pool.end();
@@ -134,11 +157,11 @@ class PostgresDb {
     await this.pool.query('SELECT 1');
     return true;
   }
-  async createUser({ name, email, preferences }) {
+  async createUser({ name, email, preferences, timeZone = 'UTC' }) {
     try {
       const { rows } = await this.pool.query(
-        'INSERT INTO users (id, name, email, preferences) VALUES ($1,$2,$3,$4) RETURNING *',
-        [randomUUID(), name, email ?? null, preferences],
+        'INSERT INTO users (id, name, email, preferences, time_zone) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+        [randomUUID(), name, email ?? null, preferences, timeZone],
       );
       return rowToUser(rows[0]);
     } catch (e) {
@@ -151,7 +174,7 @@ class PostgresDb {
     return rowToUser(rows[0]) ?? null;
   }
   async updateUser(id, patch) {
-    const cols = { preferences: 'preferences', plan: 'plan', name: 'name' };
+    const cols = { preferences: 'preferences', plan: 'plan', name: 'name', timeZone: 'time_zone', timeZoneChangedAt: 'time_zone_changed_at' };
     const sets = [];
     const vals = [id];
     for (const [k, col] of Object.entries(cols)) {
@@ -164,9 +187,9 @@ class PostgresDb {
     const { rows } = await this.pool.query(`UPDATE users SET ${sets.join(', ')} WHERE id = $1 RETURNING *`, vals);
     return rowToUser(rows[0]) ?? null;
   }
-  async completedIds(userId) {
-    const { rows } = await this.pool.query('SELECT quest_id FROM completions WHERE user_id = $1', [userId]);
-    return new Set(rows.map((r) => r.quest_id));
+  async lastDoneDays(userId) {
+    const { rows } = await this.pool.query('SELECT quest_id, max(day) AS day FROM completions WHERE user_id = $1 GROUP BY quest_id', [userId]);
+    return new Map(rows.map((r) => [r.quest_id, isoDay(r.day)]));
   }
   async completedOnDay(userId, day) {
     const { rows } = await this.pool.query('SELECT quest_id FROM completions WHERE user_id = $1 AND day = $2', [userId, day]);
@@ -174,12 +197,12 @@ class PostgresDb {
   }
   async listCompletions(userId, limit = 50) {
     const { rows } = await this.pool.query(
-      'SELECT quest_id, day, created_at FROM completions WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2',
+      'SELECT quest_id, day, note, created_at FROM completions WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2',
       [userId, limit],
     );
-    return rows.map((r) => ({ questId: r.quest_id, day: r.day.toISOString().slice(0, 10), createdAt: r.created_at.toISOString() }));
+    return rows.map((r) => ({ questId: r.quest_id, day: isoDay(r.day), note: r.note, createdAt: r.created_at.toISOString() }));
   }
-  async completeQuest(userId, questId, xp, day, maxPerDay = Infinity) {
+  async completeQuest(userId, questId, xp, day, { maxPerDay = Infinity, protection = false, note = null } = {}) {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -190,8 +213,8 @@ class PostgresDb {
         return null;
       }
       const ins = await client.query(
-        'INSERT INTO completions (user_id, quest_id, day) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
-        [userId, questId, day],
+        'INSERT INTO completions (user_id, quest_id, day, note) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING',
+        [userId, questId, day, note],
       );
       if (ins.rowCount === 0) {
         await client.query('ROLLBACK');
@@ -206,9 +229,12 @@ class PostgresDb {
         await client.query('ROLLBACK');
         return { user, limitReached: true };
       }
+      const { streak, freezeDay } = nextStreak(user, day, protection);
       const { rows } = await client.query(
-        'UPDATE users SET xp = xp + $2, streak = $3, last_completed_day = $4 WHERE id = $1 RETURNING *',
-        [userId, xp, nextStreak(user, day), day],
+        `UPDATE users SET xp = xp + $2, streak = $3, streak_freeze_day = $4,
+           last_completed_day = GREATEST(last_completed_day, $5::date)
+         WHERE id = $1 RETURNING *`,
+        [userId, xp, streak, freezeDay, day],
       );
       await client.query('COMMIT');
       return { user: rowToUser(rows[0]), alreadyDone: false };

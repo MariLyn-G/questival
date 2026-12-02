@@ -78,6 +78,7 @@ function icon(id, cls = 'ico') {
 }
 const fmtMin = (m) => (m < 60 ? `${m} min` : m % 60 ? `${(m / 60).toFixed(1)} hr` : `${m / 60} hr`);
 const utcDay = () => new Date().toISOString().slice(0, 10);
+const browserTimeZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; } };
 const cat = (c) => CAT[c] ?? CAT.urban;
 const levelOf = (xp) => 1 + Math.floor(xp / 100);
 
@@ -166,7 +167,7 @@ function planFeatures(p) {
   return [
     p.questsPerDay === 1 ? '1 quest a day' : `${p.questsPerDay} quests a day`,
     p.rerollsPerDay ? `${p.rerollsPerDay} rerolls a day` : 'Quester profile and quest log',
-    p.streakProtection ? 'Streak kept if you miss a day' : 'XP, levels and badges',
+    p.streakProtection ? 'One missed day a week keeps your streak' : 'XP, levels and badges',
     ...(p.groupQuests ? ['Group quests with friends'] : []),
     ...(p.earlySeasonal ? ['Seasonal quests a week early'] : []),
   ];
@@ -300,7 +301,7 @@ async function submitQuiz() {
   if (state.editing && state.user) {
     try {
       state.user = await api(`/users/${state.user.id}/preferences`, { method: 'PUT', body: quizPrefs() });
-      toast('Profile saved. Today\'s quests are re-picked.');
+      toast(state.today?.quests.every((q) => q.completed) ? 'Profile saved. Tomorrow\'s quests will use it.' : 'Profile saved. Today\'s open quests are re-picked.');
       openDashboard();
     } catch (e) { toast(e.message); }
     return;
@@ -327,7 +328,7 @@ async function submitSignup(e) {
   const btn = $('#signup-submit');
   btn.disabled = true;
   try {
-    const body = { name: f.elements.name.value.trim(), plan: state.pendingPlan, preferences: quizPrefs() };
+    const body = { name: f.elements.name.value.trim(), plan: state.pendingPlan, preferences: quizPrefs(), timeZone: browserTimeZone() };
     const email = f.elements.email.value.trim();
     if (email) body.email = email;
     state.user = await api('/subscriptions', { method: 'POST', body });
@@ -345,7 +346,8 @@ async function submitSignup(e) {
 // =====================================================================
 // DASHBOARD
 // =====================================================================
-const dayKey = (k) => `questival:${k}:${state.user.id}:${utcDay()}`;
+// The server decides what "today" is, in the user's time zone.
+const dayKey = (k) => `questival:${k}:${state.user.id}:${state.today?.day ?? utcDay()}`;
 const accepted = () => new Set(JSON.parse(storage.get(dayKey('accepted')) || '[]'));
 function setAccepted(ids) { storage.set(dayKey('accepted'), JSON.stringify([...ids])); }
 
@@ -361,10 +363,25 @@ async function refreshDashboard() {
   const id = state.user.id;
   const [user, today, history] = await Promise.all([api(`/users/${id}`), api(`/users/${id}/quests/today`), api(`/users/${id}/history`).catch(() => [])]);
   Object.assign(state, { user, today, history });
+  syncTimeZone();
   if (!today.quests.some((q) => q.id === state.featuredId && !q.completed)) {
     state.featuredId = (today.quests.find((q) => !q.completed) ?? today.quests[0])?.id ?? null;
   }
   renderDashboard();
+}
+
+// Travelling: move the account to the browser's time zone. The server allows
+// one change a week, so a refusal is expected and ignored.
+let tzSynced = false;
+async function syncTimeZone() {
+  const tz = browserTimeZone();
+  if (tzSynced || !state.user || state.user.timeZone === tz) return;
+  tzSynced = true;
+  try {
+    state.user = await api(`/users/${state.user.id}/timezone`, { method: 'PUT', body: { timeZone: tz } });
+    toast(`Quests now follow your local time (${tz.replaceAll('_', ' ')})`);
+    await refreshDashboard();
+  } catch { /* changed recently or unknown zone: keep the old one */ }
 }
 
 function renderDashboard() {
@@ -429,8 +446,9 @@ function renderDrop() {
       el('button', { type: 'button', class: 'btn btn-white btn3d', disabled: left === 0, onclick: reroll, title: left === 0 ? 'Explorer and Legend passes include rerolls' : null },
         icon('i-reroll'), 'Reroll', el('span', { class: 'count-tag', text: String(left) })));
   } else if (status === 'active') {
-    actions = el('div', { class: 'qc-actions' },
-      el('button', { type: 'button', class: 'btn btn-ink btn3d', onclick: (e) => complete(q, e.currentTarget) }, icon('i-check'), 'I did it, mark complete'));
+    const note = el('textarea', { class: 'qc-note', id: 'qc-note', rows: '2', maxlength: '500', placeholder: 'How did it go? (optional, shows in your quest log)', 'aria-label': 'Note about this quest' });
+    actions = el('div', { class: 'qc-actions qc-actions-col' }, note,
+      el('button', { type: 'button', class: 'btn btn-ink btn3d', onclick: (e) => complete(q, e.currentTarget, note.value) }, icon('i-check'), 'I did it, mark complete'));
   } else {
     actions = el('div', { class: 'done-banner' },
       el('span', { class: 'orb orb-gold orb-56' }, icon('i-check')),
@@ -513,7 +531,7 @@ function renderLog() {
   $('#log-note').textContent = rows.length ? `${rows.length} completed` : '';
   $('#log-list').replaceChildren(...(rows.length ? rows.map((r) => el('li', { class: 'log-item' },
     el('span', { class: 'log-icon', vars: { '--cat': cat(r.quest?.category).color } }, icon(`c-${r.quest?.category ?? 'urban'}`)),
-    el('span', { class: 'log-title', text: r.quest?.title ?? 'Retired quest' }),
+    el('span', { class: 'log-title' }, el('span', { text: r.quest?.title ?? 'Retired quest' }), r.note ? el('span', { class: 'log-note', text: r.note }) : null),
     el('span', { class: 'log-date', text: new Date(`${r.day}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' }) }),
     el('span', { class: 'log-xp', text: r.quest ? `+${r.quest.xp}` : '' })))
     : [el('li', { class: 'log-empty', text: 'Nothing here yet. Finish today\'s quest and it shows up in your log.' })]));
@@ -521,14 +539,18 @@ function renderLog() {
 
 function tick() {
   const now = new Date();
-  const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
-  let left = Math.max(0, Math.floor((next - now.getTime()) / 1000));
+  const next = state.today?.nextDayAt ? Date.parse(state.today.nextDayAt) : Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+  let left = Math.max(0, Math.ceil((next - now.getTime()) / 1000));
   const pad = (n) => String(n).padStart(2, '0');
   $('#cd-h').textContent = pad(Math.floor(left / 3600)); left %= 3600;
   $('#cd-m').textContent = pad(Math.floor(left / 60));
   $('#cd-s').textContent = pad(left % 60);
   $('#cd-note').textContent = `New quests land at ${new Date(next).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} every day.`;
-  if (left === 0 && state.today?.day !== utcDay()) refreshDashboard().catch(() => {});
+  // Once per drop, even if this device's clock runs ahead of the server's.
+  if (left === 0 && state.today && state.refreshedFor !== state.today.nextDayAt) {
+    state.refreshedFor = state.today.nextDayAt;
+    refreshDashboard().catch(() => {});
+  }
 }
 
 async function reroll() {
@@ -540,10 +562,10 @@ async function reroll() {
   } catch (e) { toast(e.message); }
 }
 
-async function complete(q, btn) {
+async function complete(q, btn, note = '') {
   btn.disabled = true;
   try {
-    const r = await api(`/users/${state.user.id}/quests/${q.id}/complete`, { method: 'POST' });
+    const r = await api(`/users/${state.user.id}/quests/${q.id}/complete`, { method: 'POST', body: note.trim() ? { note: note.trim() } : {} });
     const a = accepted(); a.delete(q.id); setAccepted(a);
     toast(r.xpEarned ? `Quest complete. +${r.xpEarned} XP` : 'Already completed');
     await refreshDashboard();
