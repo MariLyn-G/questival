@@ -2,7 +2,7 @@
 // characteristics, then picks a diverse top-N. Pure and synchronous: about
 // 60 quests x a handful of arithmetic ops, i.e. microseconds per call.
 
-import { QUESTS, CATEGORIES } from '../data/quests.js';
+import { QUESTS, CATEGORIES, QUEST_BY_ID } from '../data/quests.js';
 
 export const TRAITS = {
   introvert: { reason: 'Works well for introverts', categories: { wellness: 1, creative: 1, learning: 0.5 }, tags: { calm: 1, writing: 0.5 }, socialBias: 'solo' },
@@ -134,32 +134,70 @@ export function scoreQuest(quest, prefs) {
   return { score, reasons: [...new Set(reasons)].slice(0, 3) };
 }
 
+// Repeats: a quest the user has done can come back, but new quests always go
+// first. Each tier is only used when the ones before it can't fill the list.
+// A plain 60-day cooldown would leave most users with an empty list for weeks
+// once they've done every quest that fits them.
+export const REPEAT_TIERS = [60, 21, 7];
+// Variants of one template ("Cook a dish from Peru", "... from Korea") count
+// as different quests, but two of them shouldn't come within a few days of
+// each other, and a list never holds two of them.
+export const TEMPLATE_GAP_DAYS = 3;
+
+const templateOf = (id) => QUEST_BY_ID.get(id)?.template ?? id;
+
+function repeatTier(lastDay, today) {
+  if (!lastDay || !today) return 0;
+  const days = dayDiff(lastDay, today);
+  const i = REPEAT_TIERS.findIndex((min) => days >= min);
+  return i === -1 ? null : i + 1;
+}
+
 /**
  * @param {object} prefs   normalised preferences
- * @param {object} opts    { seed, count, exclude:Set<string> }
+ * @param {object} opts    { seed, count, exclude:Set<string>, lastDone:Map<questId, day>, today }
  */
-export function recommend(prefs, { seed = 'anon', count = 3, exclude = new Set() } = {}) {
+export function recommend(prefs, { seed = 'anon', count = 3, exclude = new Set(), lastDone = new Map(), today = null } = {}) {
   const rand = mulberry32(hashString(seed));
+  // Excluding a quest (today's list, a reroll) also excludes its siblings.
+  const excludedTemplates = new Set([...exclude].map(templateOf));
+  const templateLast = new Map();
+  for (const [id, day] of lastDone) {
+    const t = templateOf(id);
+    if (!templateLast.has(t) || templateLast.get(t) < day) templateLast.set(t, day);
+  }
   const scored = [];
   for (const quest of QUESTS) {
-    if (exclude.has(quest.id)) continue;
+    if (exclude.has(quest.id) || excludedTemplates.has(quest.template)) continue;
+    const tLast = templateLast.get(quest.template);
+    if (tLast && today && dayDiff(tLast, today) < TEMPLATE_GAP_DAYS) continue;
+    const last = lastDone.get(quest.id);
+    const tier = repeatTier(last, today);
+    if (tier == null) continue;
     const s = scoreQuest(quest, prefs);
     if (!s) continue;
+    const reasons = tier ? [...s.reasons, `Done ${dayDiff(last, today)} days ago. Try it somewhere new`] : s.reasons;
     // Jitter gives variety day to day without overriding real preferences.
-    scored.push({ quest, score: s.score + rand() * 1.5, reasons: s.reasons });
+    scored.push({ quest, tier, score: s.score + rand() * 1.5, reasons });
   }
-  scored.sort((a, b) => b.score - a.score);
+  scored.sort((a, b) => a.tier - b.tier || b.score - a.score);
 
-  // Diversity: no more than one quest per category until we run out.
+  // Fill from the freshest tier first. Within a tier, no more than one quest
+  // per category until that tier runs out.
   const picked = [];
   const usedCats = new Set();
-  for (const pass of [true, false]) {
-    for (const item of scored) {
-      if (picked.length >= count) break;
-      if (picked.includes(item)) continue;
-      if (pass && usedCats.has(item.quest.category)) continue;
-      picked.push(item);
-      usedCats.add(item.quest.category);
+  const usedTemplates = new Set();
+  const tiers = [...new Set(scored.map((x) => x.tier))];
+  for (const tier of tiers) {
+    for (const pass of [true, false]) {
+      for (const item of scored) {
+        if (picked.length >= count) break;
+        if (item.tier !== tier || picked.includes(item) || usedTemplates.has(item.quest.template)) continue;
+        if (pass && usedCats.has(item.quest.category)) continue;
+        picked.push(item);
+        usedCats.add(item.quest.category);
+        usedTemplates.add(item.quest.template);
+      }
     }
   }
 
@@ -170,6 +208,96 @@ export function recommend(prefs, { seed = 'anon', count = 3, exclude = new Set()
   }));
 }
 
-export function todayKey(date = new Date()) {
-  return date.toISOString().slice(0, 10);
+export function dayDiff(a, b) {
+  return Math.round((Date.parse(b) - Date.parse(a)) / 86_400_000);
+}
+
+// ---------- capacity ----------
+/**
+ * Roughly how many quests a day a profile can sustain once the first run of
+ * new quests is used up. A single quest can come back every 7 days; a
+ * template every 3 days (or every 7 days per variant if it has fewer than 3).
+ * Used to warn before someone pays for more quests a day than fit them.
+ */
+export function dailyCapacity(prefs) {
+  const variants = new Map();
+  for (const quest of QUESTS) {
+    if (scoreQuest(quest, prefs)) variants.set(quest.template, (variants.get(quest.template) ?? 0) + 1);
+  }
+  const minGap = REPEAT_TIERS.at(-1);
+  let perDay = 0;
+  for (const n of variants.values()) perDay += Math.min(1 / TEMPLATE_GAP_DAYS, n / minGap);
+  return { baseQuests: variants.size, perDay: Math.floor(perDay * 10) / 10 };
+}
+
+// ---------- time zones ----------
+// A user's "day" is their local calendar date, so daily quests, limits and
+// streaks roll over at their midnight, not UTC midnight.
+const formatters = new Map();
+function formatter(tz) {
+  let f = formatters.get(tz);
+  if (!f) {
+    // en-CA formats dates as YYYY-MM-DD.
+    f = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+    formatters.set(tz, f);
+  }
+  return f;
+}
+
+export function isValidTimeZone(tz) {
+  if (typeof tz !== 'string' || !tz || tz.length > 64) return false;
+  try {
+    formatter(tz);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function todayKey(date = new Date(), tz = 'UTC') {
+  return formatter(isValidTimeZone(tz) ? tz : 'UTC').format(date);
+}
+
+/** The first instant after `date` that falls on the next local day (DST-safe). */
+export function nextDayStart(date = new Date(), tz = 'UTC') {
+  const today = todayKey(date, tz);
+  let lo = date.getTime();
+  let hi = lo + 27 * 3600_000;
+  while (hi - lo > 1) { // ~27 steps
+    const mid = Math.floor((lo + hi) / 2);
+    if (todayKey(new Date(mid), tz) === today) lo = mid;
+    else hi = mid;
+  }
+  return new Date(hi);
+}
+
+// ---------- streaks ----------
+// Paid plans with streak protection get one missed day forgiven per 7 days.
+export const FREEZE_EVERY_DAYS = 7;
+
+function freezeAvailable(user, day) {
+  return !user.streakFreezeDay || dayDiff(user.streakFreezeDay, day) >= FREEZE_EVERY_DAYS;
+}
+
+/** Streak after completing a quest on `day`. Returns { streak, freezeDay }. */
+export function nextStreak(user, day, protection = false) {
+  const keep = { streak: user.streak, freezeDay: user.streakFreezeDay ?? null };
+  if (!user.lastCompletedDay) return { ...keep, streak: 1 };
+  const d = dayDiff(user.lastCompletedDay, day);
+  if (d <= 0) return { ...keep, streak: Math.max(1, user.streak) };
+  if (d === 1) return { ...keep, streak: user.streak + 1 };
+  if (d === 2 && protection && freezeAvailable(user, day)) {
+    const missed = new Date(Date.parse(day) - 86_400_000).toISOString().slice(0, 10);
+    return { streak: user.streak + 1, freezeDay: missed };
+  }
+  return { ...keep, streak: 1 };
+}
+
+/** The streak to show today: 0 once a day has been missed without cover. */
+export function currentStreak(user, today, protection = false) {
+  if (!user.lastCompletedDay) return 0;
+  const d = dayDiff(user.lastCompletedDay, today);
+  if (d <= 1) return user.streak;
+  if (d === 2 && protection && freezeAvailable(user, today)) return user.streak;
+  return 0;
 }

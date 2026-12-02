@@ -2,10 +2,13 @@
 // cached so a typical request costs one Redis GET and some arithmetic.
 
 import { QUEST_BY_ID } from './data/quests.js';
-import { PLANS, normalisePreferences, recommend, todayKey } from './engine/recommend.js';
+import { PLANS, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart, normalisePreferences, recommend, todayKey } from './engine/recommend.js';
 
 const USER_TTL = 300; // seconds
 const DAILY_TTL = 36 * 3600;
+// Changing time zone moves the user's "today". Without a limit, flipping
+// between UTC+14 and UTC-12 would give two days' worth of quests at once.
+export const TIME_ZONE_CHANGE_DAYS = 7;
 
 export class HttpError extends Error {
   constructor(status, message) {
@@ -17,8 +20,15 @@ export class HttpError extends Error {
 export function createService({ db, cache, now = () => new Date() }) {
   const userKey = (id) => `user:${id}`;
   const dailyKey = (id, day) => `daily:${id}:${day}`;
+  const planOf = (user) => PLANS[user.plan] ?? PLANS.free;
+  const dayOf = (user) => todayKey(now(), user.timeZone);
 
-  async function getUser(id) {
+  // What the API returns: the stored streak only counts while it is unbroken.
+  function present(user) {
+    return { ...user, streak: currentStreak(user, dayOf(user), planOf(user).streakProtection) };
+  }
+
+  async function loadUser(id) {
     const cached = await cache.get(userKey(id));
     if (cached) return cached;
     const user = await db.getUser(id);
@@ -32,14 +42,17 @@ export function createService({ db, cache, now = () => new Date() }) {
     return user;
   }
 
-  async function buildDaily(user, day, rerolls = 0, keep = [], avoid = []) {
-    const plan = PLANS[user.plan] ?? PLANS.free;
-    const done = await db.completedIds(user.id);
-    const exclude = new Set([...done, ...avoid, ...keep]);
+  // `keep` defaults to the quests completed today according to the database,
+  // so a lost or deleted cache entry can't hand out a fresh daily allowance.
+  async function buildDaily(user, day, rerolls = 0, keep = null, avoid = []) {
+    const plan = planOf(user);
+    keep ??= await db.completedOnDay(user.id, day);
     const fresh = recommend(user.preferences, {
       seed: `${user.id}:${day}:${rerolls}`,
       count: Math.max(0, plan.questsPerDay - keep.length),
-      exclude,
+      exclude: new Set([...avoid, ...keep]),
+      lastDone: await db.lastDoneDays(user.id),
+      today: day,
     });
     const keptQuests = keep.map((id) => ({ ...QUEST_BY_ID.get(id), match: null, reasons: ['Completed today'] }));
     return {
@@ -54,9 +67,12 @@ export function createService({ db, cache, now = () => new Date() }) {
     };
   }
 
-  function hydrate(daily, plan) {
+  function hydrate(daily, user) {
+    const plan = planOf(user);
     return {
       day: daily.day,
+      nextDayAt: nextDayStart(now(), user.timeZone).toISOString(),
+      capacity: dailyCapacity(user.preferences),
       rerollsUsed: daily.rerolls,
       rerollsLeft: Math.max(0, plan.rerollsPerDay - daily.rerolls),
       quests: daily.quests.map((q) => ({
@@ -68,7 +84,7 @@ export function createService({ db, cache, now = () => new Date() }) {
     };
   }
 
-  async function getDaily(user, day = todayKey(now())) {
+  async function getDaily(user, day = dayOf(user)) {
     let daily = await cache.get(dailyKey(user.id, day));
     if (!daily) {
       daily = await buildDaily(user, day);
@@ -77,8 +93,19 @@ export function createService({ db, cache, now = () => new Date() }) {
     return daily;
   }
 
+  // Re-pick today's open quests after a preference or plan change. Completed
+  // quests and the reroll count carry over, otherwise each change would reset
+  // the daily quest and reroll limits.
+  async function repickDaily(user, day = dayOf(user)) {
+    const current = await cache.get(dailyKey(user.id, day));
+    const daily = await buildDaily(user, day, current?.rerolls ?? 0);
+    await cache.set(dailyKey(user.id, day), daily, DAILY_TTL);
+  }
+
   return {
     plans: () => Object.values(PLANS),
+
+    previewCapacity: (rawPrefs) => dailyCapacity(normalisePreferences(rawPrefs)),
 
     previewQuests(rawPrefs, count = 3) {
       const prefs = normalisePreferences(rawPrefs);
@@ -86,42 +113,56 @@ export function createService({ db, cache, now = () => new Date() }) {
       return recommend(prefs, { seed: `preview:${todayKey(now())}:${JSON.stringify(prefs)}`, count: Math.min(count, 5) });
     },
 
-    async subscribe({ name, email, preferences, plan = 'free' }) {
+    async subscribe({ name, email, preferences, plan = 'free', timeZone = 'UTC' }) {
       if (!PLANS[plan]) throw new HttpError(400, 'Unknown plan');
-      const user = await db.createUser({ name, email, preferences: normalisePreferences(preferences) });
+      if (!isValidTimeZone(timeZone)) throw new HttpError(400, 'Unknown time zone');
+      const user = await db.createUser({ name, email, timeZone, preferences: normalisePreferences(preferences) });
       const withPlan = plan === 'free' ? user : await db.updateUser(user.id, { plan });
-      return writeUser(withPlan);
+      return present(await writeUser(withPlan));
     },
 
-    getUser,
+    async getUser(id) {
+      return present(await loadUser(id));
+    },
 
     async updatePreferences(id, rawPrefs) {
-      await getUser(id);
+      await loadUser(id);
       const user = await db.updateUser(id, { preferences: normalisePreferences(rawPrefs) });
-      // New preferences mean today's quests should be re-picked.
-      await cache.del(dailyKey(id, todayKey(now())));
-      return writeUser(user);
+      // New preferences mean today's open quests should be re-picked.
+      await repickDaily(user);
+      return present(await writeUser(user));
+    },
+
+    async changeTimeZone(id, timeZone) {
+      if (!isValidTimeZone(timeZone)) throw new HttpError(400, 'Unknown time zone');
+      const user = await loadUser(id);
+      if (user.timeZone === timeZone) return present(user);
+      if (user.timeZoneChangedAt && dayDiff(user.timeZoneChangedAt.slice(0, 10), now().toISOString().slice(0, 10)) < TIME_ZONE_CHANGE_DAYS) {
+        throw new HttpError(429, `Time zone can be changed once every ${TIME_ZONE_CHANGE_DAYS} days`);
+      }
+      const updated = await db.updateUser(id, { timeZone, timeZoneChangedAt: now().toISOString() });
+      return present(await writeUser(updated));
     },
 
     async changePlan(id, plan) {
       if (!PLANS[plan]) throw new HttpError(400, 'Unknown plan');
-      await getUser(id);
+      await loadUser(id);
       // Payment would be captured here (e.g. Stripe Checkout + webhook)
       // before the plan is switched.
       const user = await db.updateUser(id, { plan });
-      await cache.del(dailyKey(id, todayKey(now())));
-      return writeUser(user);
+      await repickDaily(user);
+      return present(await writeUser(user));
     },
 
     async todaysQuests(id) {
-      const user = await getUser(id);
-      return hydrate(await getDaily(user), PLANS[user.plan] ?? PLANS.free);
+      const user = await loadUser(id);
+      return hydrate(await getDaily(user), user);
     },
 
     async reroll(id) {
-      const user = await getUser(id);
-      const plan = PLANS[user.plan] ?? PLANS.free;
-      const day = todayKey(now());
+      const user = await loadUser(id);
+      const plan = planOf(user);
+      const day = dayOf(user);
       const current = await getDaily(user, day);
       if (current.rerolls >= plan.rerollsPerDay) {
         throw new HttpError(403, plan.rerollsPerDay === 0 ? 'Rerolls are a paid feature' : 'No rerolls left today');
@@ -129,27 +170,33 @@ export function createService({ db, cache, now = () => new Date() }) {
       const avoid = current.quests.map((q) => q.id);
       const daily = await buildDaily(user, day, current.rerolls + 1, current.completed, avoid);
       await cache.set(dailyKey(id, day), daily, DAILY_TTL);
-      return hydrate(daily, plan);
+      return hydrate(daily, user);
     },
 
-    async complete(id, questId) {
-      const user = await getUser(id);
-      const day = todayKey(now());
+    async complete(id, questId, note = null) {
+      const user = await loadUser(id);
+      const day = dayOf(user);
       const daily = await getDaily(user, day);
       if (!daily.quests.some((q) => q.id === questId)) throw new HttpError(400, 'That quest is not on today\'s list');
       const quest = QUEST_BY_ID.get(questId);
-      const result = await db.completeQuest(id, questId, quest.xp, day);
+      const plan = planOf(user);
+      const result = await db.completeQuest(id, questId, quest.xp, day, {
+        maxPerDay: plan.questsPerDay,
+        protection: plan.streakProtection,
+        note: note?.trim() || null,
+      });
       if (!result) throw new HttpError(404, 'User not found');
+      if (result.limitReached) throw new HttpError(403, 'Daily quest limit reached');
       if (!daily.completed.includes(questId)) {
         daily.completed.push(questId);
         await cache.set(dailyKey(id, day), daily, DAILY_TTL);
       }
       await writeUser(result.user);
-      return { user: result.user, xpEarned: result.alreadyDone ? 0 : quest.xp, alreadyDone: result.alreadyDone };
+      return { user: present(result.user), xpEarned: result.alreadyDone ? 0 : quest.xp, alreadyDone: result.alreadyDone };
     },
 
     async history(id) {
-      await getUser(id);
+      await loadUser(id);
       const rows = await db.listCompletions(id);
       return rows.map((r) => ({ ...r, quest: QUEST_BY_ID.get(r.questId) ?? null }));
     },

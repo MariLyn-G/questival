@@ -1,4 +1,4 @@
-import { CATEGORIES, QUESTS } from '../data/quests.js';
+import { CATALOGUE, CATEGORIES, QUESTS, TEMPLATE_COUNT } from '../data/quests.js';
 import { ADDONS, DELIVERY, TRAITS } from '../engine/recommend.js';
 import { EmailTakenError } from '../store/db.js';
 
@@ -32,6 +32,7 @@ export default async function api(app, { service }) {
     categories: CATEGORIES,
     traits: Object.keys(TRAITS),
     questCount: QUESTS.length,
+    templateCount: TEMPLATE_COUNT,
     delivery: DELIVERY,
     addons: Object.values(ADDONS),
   }));
@@ -40,7 +41,8 @@ export default async function api(app, { service }) {
 
   app.get('/quests', async (req, reply) => {
     reply.header('cache-control', 'public, max-age=300');
-    return QUESTS;
+    // One per base quest or template, for browsing. Variants are not listed.
+    return CATALOGUE;
   });
 
   app.post('/recommendations', {
@@ -51,7 +53,12 @@ export default async function api(app, { service }) {
         properties: { preferences, count: { type: 'integer', minimum: 1, maximum: 5 } },
       },
     },
-  }, async (req) => ({ quests: service.previewQuests(req.body.preferences ?? {}, req.body.count ?? 3) }));
+  }, async (req) => ({
+    quests: service.previewQuests(req.body.preferences ?? {}, req.body.count ?? 3),
+    // How many quests a day these answers can sustain; the plan picker warns
+    // when a plan promises more.
+    capacity: service.previewCapacity(req.body.preferences ?? {}),
+  }));
 
   app.post('/subscriptions', {
     schema: {
@@ -64,6 +71,7 @@ export default async function api(app, { service }) {
           email: { type: 'string', format: 'email', maxLength: 200 },
           plan: planId,
           preferences,
+          timeZone: { type: 'string', minLength: 1, maxLength: 64 },
         },
       },
     },
@@ -87,6 +95,13 @@ export default async function api(app, { service }) {
     schema: { params: userIdParams, body: { type: 'object', required: ['plan'], properties: { plan: planId } } },
   }, async (req) => service.changePlan(req.params.id, req.body.plan));
 
+  app.put('/users/:id/timezone', {
+    schema: {
+      params: userIdParams,
+      body: { type: 'object', required: ['timeZone'], additionalProperties: false, properties: { timeZone: { type: 'string', minLength: 1, maxLength: 64 } } },
+    },
+  }, async (req) => service.changeTimeZone(req.params.id, req.body.timeZone));
+
   app.get('/users/:id/quests/today', { schema: { params: userIdParams } }, async (req) => service.todaysQuests(req.params.id));
 
   app.post('/users/:id/quests/reroll', { schema: { params: userIdParams } }, async (req) => service.reroll(req.params.id));
@@ -96,10 +111,16 @@ export default async function api(app, { service }) {
       params: {
         type: 'object',
         required: ['id', 'questId'],
-        properties: { id: { type: 'string', format: 'uuid' }, questId: { type: 'string', maxLength: 20 } },
+        properties: { id: { type: 'string', format: 'uuid' }, questId: { type: 'string', maxLength: 48 } },
+      },
+      // Optional: a short note about how it went, shown in the quest log.
+      body: {
+        type: ['object', 'null'],
+        additionalProperties: false,
+        properties: { note: { type: 'string', maxLength: 500 } },
       },
     },
-  }, async (req) => service.complete(req.params.id, req.params.questId));
+  }, async (req) => service.complete(req.params.id, req.params.questId, req.body?.note ?? null));
 
   app.get('/users/:id/history', { schema: { params: userIdParams } }, async (req) => service.history(req.params.id));
 }

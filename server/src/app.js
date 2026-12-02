@@ -12,6 +12,17 @@ import { createCache } from './store/cache.js';
 
 const WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../web');
 
+// Which X-Forwarded-For hops to believe. Off by default, so a client talking
+// to the API directly can't pick its own IP and dodge the per-IP rate limit.
+// Behind one reverse proxy set TRUST_PROXY=1 (the client IP is then the
+// address that proxy appended). An IP, CIDR or comma-separated list also works.
+export function parseTrustProxy(v) {
+  if (v == null || v === '' || v === 'false' || v === '0') return false;
+  if (/^\d+$/.test(v)) return Number(v);
+  if (v === 'true') throw new Error('TRUST_PROXY=true trusts client-supplied X-Forwarded-For; use a hop count or proxy address');
+  return v;
+}
+
 export async function buildApp({
   db = createDb(),
   cache = createCache(),
@@ -20,15 +31,17 @@ export async function buildApp({
   logger = { level: process.env.LOG_LEVEL ?? 'warn' },
   rateLimitMax = Number(process.env.RATE_LIMIT_MAX ?? 1200),
   serveStatic = process.env.SERVE_STATIC !== 'false',
+  trustProxy = parseTrustProxy(process.env.TRUST_PROXY),
+  now, // clock override for tests
 } = {}) {
   const app = Fastify({
     logger,
-    trustProxy: true,
+    trustProxy,
     bodyLimit: 16 * 1024,
   });
 
   await db.init();
-  const service = createService({ db, cache });
+  const service = createService({ db, cache, ...(now ? { now } : {}) });
 
   await app.register(helmet, {
     contentSecurityPolicy: {
