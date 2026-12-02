@@ -2,7 +2,7 @@
 // cached so a typical request costs one Redis GET and some arithmetic.
 
 import { QUEST_BY_ID } from './data/quests.js';
-import { PLANS, currentStreak, dayDiff, isValidTimeZone, nextDayStart, normalisePreferences, recommend, todayKey } from './engine/recommend.js';
+import { PLANS, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart, normalisePreferences, recommend, todayKey } from './engine/recommend.js';
 
 const USER_TTL = 300; // seconds
 const DAILY_TTL = 36 * 3600;
@@ -72,6 +72,7 @@ export function createService({ db, cache, now = () => new Date() }) {
     return {
       day: daily.day,
       nextDayAt: nextDayStart(now(), user.timeZone).toISOString(),
+      capacity: dailyCapacity(user.preferences),
       rerollsUsed: daily.rerolls,
       rerollsLeft: Math.max(0, plan.rerollsPerDay - daily.rerolls),
       quests: daily.quests.map((q) => ({
@@ -103,6 +104,8 @@ export function createService({ db, cache, now = () => new Date() }) {
 
   return {
     plans: () => Object.values(PLANS),
+
+    previewCapacity: (rawPrefs) => dailyCapacity(normalisePreferences(rawPrefs)),
 
     previewQuests(rawPrefs, count = 3) {
       const prefs = normalisePreferences(rawPrefs);

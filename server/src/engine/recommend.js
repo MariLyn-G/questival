@@ -212,6 +212,24 @@ export function dayDiff(a, b) {
   return Math.round((Date.parse(b) - Date.parse(a)) / 86_400_000);
 }
 
+// ---------- capacity ----------
+/**
+ * Roughly how many quests a day a profile can sustain once the first run of
+ * new quests is used up. A single quest can come back every 7 days; a
+ * template every 3 days (or every 7 days per variant if it has fewer than 3).
+ * Used to warn before someone pays for more quests a day than fit them.
+ */
+export function dailyCapacity(prefs) {
+  const variants = new Map();
+  for (const quest of QUESTS) {
+    if (scoreQuest(quest, prefs)) variants.set(quest.template, (variants.get(quest.template) ?? 0) + 1);
+  }
+  const minGap = REPEAT_TIERS.at(-1);
+  let perDay = 0;
+  for (const n of variants.values()) perDay += Math.min(1 / TEMPLATE_GAP_DAYS, n / minGap);
+  return { baseQuests: variants.size, perDay: Math.floor(perDay * 10) / 10 };
+}
+
 // ---------- time zones ----------
 // A user's "day" is their local calendar date, so daily quests, limits and
 // streaks roll over at their midnight, not UTC midnight.

@@ -532,6 +532,7 @@ dialog::backdrop { background: rgb(22 17 43 / .55); }
 .plan-opt[aria-pressed="true"], .plan-opt.current { background: var(--lime); box-shadow: 0 5px 0 var(--ink); }
 .plan-opt strong { font-family: var(--display); font-weight: 800; font-size: 20px; display: block; }
 .plan-opt small { font-size: 13px; font-weight: 600; color: var(--muted); }
+.plan-opt .po-warn { display: block; margin-top: 4px; color: #A3124F; font-weight: 700; }
 .plan-opt .po-price { font-family: var(--display); font-weight: 800; font-size: 18px; white-space: nowrap; }
 #toast { position: fixed; left: 50%; bottom: calc(28px + env(safe-area-inset-bottom, 0px)); z-index: 50; transform: translate(-50%, 16px); opacity: 0; pointer-events: none; background: var(--ink); color: var(--lime); font-weight: 800; padding: 14px 22px; border-radius: 999px; box-shadow: 0 5px 0 var(--violet); transition: opacity .2s ease, transform .2s ease; max-width: calc(100% - 32px); }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }

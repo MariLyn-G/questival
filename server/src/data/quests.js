@@ -44,6 +44,11 @@ const BASE = [
   q('adv-05', 'adventure', 'Try a sport you have never played', 'Book a drop-in class for climbing, fencing, archery or anything new to you.', { energy: 3, budget: 2, minutes: 120, boldness: 3, setting: 'indoor', tags: ['sport', 'new-skill'] }),
   q('adv-06', 'adventure', 'Micro-adventure overnight', 'Pack light and sleep somewhere new within an hour of home: a campsite, a hostel, a friend\'s balcony.', { energy: 3, budget: 1, minutes: 720, boldness: 3, setting: 'outdoor', tags: ['overnight', 'nature'] }),
   q('adv-07', 'adventure', 'Map a secret spot', 'Find a hidden bench, alley or viewpoint in your area and give it a name.', { energy: 2, minutes: 60, boldness: 1, setting: 'outdoor', tags: ['explore', 'urban'] }),
+  // Short adventures (15 minutes or less) for people with little time.
+  q('adv-08', 'adventure', 'Take the other exit', 'Leave home, work or the station by a door or route you never use, then walk five minutes in the new direction.', { energy: 2, minutes: 10, boldness: 1, setting: 'outdoor', tags: ['explore', 'spontaneous'] }),
+  q('adv-09', 'adventure', 'Lunch somewhere new', 'Eat today\'s lunch somewhere you have never eaten it: a stairwell window, a different bench, a quiet corner of a station.', { minutes: 15, boldness: 2, tags: ['spontaneous', 'explore'] }),
+  q('adv-10', 'adventure', 'Ask for the local secret', 'Ask someone who works nearby for one thing around here that most people miss. Go and see it.', { energy: 2, minutes: 15, boldness: 3, tags: ['new-people', 'explore'] }),
+  q('adv-11', 'adventure', 'Five-minute summit', 'Climb the highest point you can reach in five minutes (a car park roof, a footbridge, a hill) and look around for five more.', { energy: 2, minutes: 15, boldness: 1, setting: 'outdoor', tags: ['views', 'sport'] }),
 
   // creative
   q('cre-01', 'creative', 'Blind contour portrait', 'Draw someone\'s portrait without looking at the paper. Frame the funniest result.', { minutes: 20, boldness: 1, social: 'either', setting: 'indoor', tags: ['drawing', 'silly'] }),
@@ -55,6 +60,10 @@ const BASE = [
   q('cre-07', 'creative', 'Photo scavenger hunt', 'Photograph something for each letter of your name, in order, in one walk.', { energy: 2, minutes: 60, boldness: 1, setting: 'outdoor', tags: ['photography', 'explore'] }),
   q('cre-08', 'creative', 'Open mic debut', 'Perform anything for three minutes at a local open mic: poem, joke, song.', { energy: 2, budget: 1, minutes: 120, boldness: 3, social: 'group', setting: 'indoor', tags: ['performance', 'public'] }),
   q('cre-09', 'creative', 'Redesign a cereal box', 'Design packaging for an imaginary product that solves a tiny daily annoyance.', { minutes: 45, boldness: 1, setting: 'indoor', tags: ['design', 'silly'] }),
+  q('cre-10', 'creative', 'Ten-minute zine', 'Fold one sheet of paper into an eight-page mini zine and fill it with your week.', { minutes: 15, boldness: 1, setting: 'indoor', tags: ['writing', 'drawing', 'making'] }),
+  q('cre-11', 'creative', 'Three haiku', 'Write three haiku about things you notice on one journey today.', { minutes: 10, boldness: 1, tags: ['writing'] }),
+  q('cre-12', 'creative', 'Shelf exhibition', 'Turn one shelf or windowsill into a tiny exhibition. Write a title card for it.', { minutes: 15, boldness: 1, setting: 'indoor', tags: ['design', 'making'] }),
+  q('cre-13', 'creative', 'Field recording', 'Record one minute of the most interesting sound you can find outside and give it a title.', { minutes: 10, boldness: 1, setting: 'outdoor', tags: ['music', 'explore'] }),
 
   // food
   q('food-01', 'food', 'Cook a country you have never tasted', 'Spin a globe (or a random country generator) and cook a traditional dish from there.', { energy: 2, budget: 1, minutes: 120, boldness: 2, setting: 'indoor', tags: ['cooking', 'culture'] }),
@@ -64,6 +73,10 @@ const BASE = [
   q('food-05', 'food', 'Bake grandma\'s recipe', 'Ask an elder for a family recipe and bake it with them on a call or in person.', { energy: 2, budget: 1, minutes: 120, boldness: 1, setting: 'indoor', tags: ['baking', 'family'] }),
   q('food-06', 'food', 'Three-ingredient challenge', 'Cook a meal using only three ingredients from your cupboard (salt and oil are free).', { minutes: 40, boldness: 1, setting: 'indoor', tags: ['cooking', 'frugal'] }),
   q('food-07', 'food', 'Forage responsibly', 'Join a guided forage walk or identify three edible plants with a field guide.', { energy: 2, minutes: 120, boldness: 2, setting: 'outdoor', tags: ['nature', 'learning'] }),
+  q('food-08', 'food', 'Blind taste test', 'Line up three versions of one thing (crisps, apples, teas, chocolate) and rank them with your eyes closed.', { budget: 1, minutes: 15, boldness: 1, setting: 'indoor', tags: ['curious', 'silly'] }),
+  q('food-09', 'food', 'The spice you never use', 'Find a spice at the back of your cupboard, look up what it is usually for, and add a pinch to your next meal.', { minutes: 10, boldness: 1, setting: 'indoor', tags: ['cooking', 'curious'] }),
+  q('food-10', 'food', 'Menu-worthy toast', 'Make the best-looking slice of toast you can from what is in your kitchen. Photograph it like a restaurant would.', { minutes: 10, boldness: 1, setting: 'indoor', tags: ['cooking', 'silly'] }),
+  q('food-11', 'food', 'Make one cup properly', 'Make tea or coffee the slow way: measure, time it and taste it. Write down what changed compared to usual.', { minutes: 15, boldness: 1, setting: 'indoor', tags: ['calm', 'curious'] }),
 
   // kindness
   q('kind-01', 'kindness', 'Anonymous compliment notes', 'Leave five handwritten compliment notes in public places.', { budget: 0, minutes: 30, boldness: 2, setting: 'either', tags: ['notes', 'public'] }),
@@ -72,6 +85,10 @@ const BASE = [
   q('kind-04', 'kindness', 'Volunteer for an afternoon', 'Sign up for a one-off shift at a food bank, shelter or community garden.', { energy: 2, minutes: 240, boldness: 2, social: 'group', tags: ['community'] }),
   q('kind-05', 'kindness', 'Pay it forward coffee', 'Pay for the next person\'s coffee and leave before they find out.', { budget: 1, minutes: 15, boldness: 2, setting: 'indoor', tags: ['spontaneous', 'public'] }),
   q('kind-06', 'kindness', 'Call someone you miss', 'Phone (not text) someone you have not spoken to in over a year.', { minutes: 30, boldness: 2, setting: 'indoor', tags: ['connection', 'family'] }),
+  q('kind-07', 'kindness', 'One-minute voice note', 'Send a friend a voice note about one specific thing you like about them.', { minutes: 5, boldness: 2, tags: ['connection', 'gratitude'] }),
+  q('kind-08', 'kindness', 'Write a proper review', 'Write a detailed, kind review for a small local business you like. Name the person who helped you if you can.', { minutes: 10, boldness: 1, tags: ['community', 'writing'] }),
+  q('kind-09', 'kindness', 'Help one stranger', 'Hold a door, carry a bag or give directions. Help one stranger today without being asked.', { minutes: 10, boldness: 2, setting: 'outdoor', tags: ['public', 'spontaneous'] }),
+  q('kind-10', 'kindness', 'Do the chore nobody likes', 'Do one job someone you live or work with hates, without being asked and without mentioning it.', { energy: 2, minutes: 15, boldness: 1, setting: 'indoor', tags: ['community'] }),
 
   // learning
   q('learn-01', 'learning', 'Learn 20 words of a new language', 'Pick a language you know nothing of and learn to introduce yourself and order food.', { minutes: 45, boldness: 1, setting: 'indoor', tags: ['language', 'culture'] }),
@@ -81,6 +98,10 @@ const BASE = [
   q('learn-05', 'learning', 'Star-gazing session', 'Learn three constellations and find them in the night sky.', { minutes: 60, boldness: 1, setting: 'outdoor', tags: ['night', 'science'] }),
   q('learn-06', 'learning', 'Interview an expert', 'Ask someone with a job you find fascinating for a 20-minute chat.', { minutes: 45, boldness: 3, tags: ['connection', 'curious'] }),
   q('learn-07', 'learning', 'Learn a card trick', 'Master one card trick well enough to fool a friend.', { minutes: 45, boldness: 1, setting: 'indoor', tags: ['new-skill', 'silly'] }),
+  q('learn-08', 'learning', 'Where words come from', 'Look up the origin of three words you used today. Tell someone the best one.', { minutes: 10, boldness: 1, tags: ['language', 'curious'] }),
+  q('learn-09', 'learning', 'Read the plaque', 'Stop at a plaque, statue or old building you always walk past and find out its story.', { minutes: 15, boldness: 1, setting: 'outdoor', tags: ['culture', 'explore'] }),
+  q('learn-10', 'learning', 'Map from memory', 'Draw a map of your neighbourhood from memory, then compare it with a real map.', { minutes: 15, boldness: 1, setting: 'indoor', tags: ['curious', 'drawing'] }),
+  q('learn-11', 'learning', 'How does it work?', 'Pick something you use every day (a zip, a lock, a toaster) and find out exactly how it works.', { minutes: 15, boldness: 1, setting: 'indoor', tags: ['science', 'curious'] }),
 
   // outdoors
   q('out-01', 'outdoors', 'Wild swim', 'Find a safe, known swimming spot and take a dip in natural water.', { energy: 3, minutes: 90, boldness: 3, setting: 'outdoor', tags: ['water', 'nature'] }),
@@ -90,6 +111,10 @@ const BASE = [
   q('out-05', 'outdoors', 'Plant something', 'Plant a seed, a herb or a tree and commit to keeping it alive for a month.', { budget: 1, minutes: 30, boldness: 1, setting: 'outdoor', tags: ['gardening', 'nature'] }),
   q('out-06', 'outdoors', 'Barefoot grass walk', 'Walk barefoot on grass for fifteen minutes and notice every texture.', { minutes: 15, boldness: 1, setting: 'outdoor', tags: ['calm', 'mindful'] }),
   q('out-07', 'outdoors', 'Bike to somewhere new', 'Cycle to a town or neighbourhood you have never visited.', { energy: 3, minutes: 180, boldness: 2, setting: 'outdoor', tags: ['sport', 'explore'] }),
+  q('out-08', 'outdoors', 'Sky check', 'Step outside and find the moon, the wind direction and one bird. Write all three down.', { minutes: 10, boldness: 1, setting: 'outdoor', tags: ['nature', 'calm'] }),
+  q('out-09', 'outdoors', 'Ten minutes under a tree', 'Sit under a tree for ten minutes and count every living thing you can spot.', { minutes: 10, boldness: 1, setting: 'outdoor', tags: ['nature', 'mindful'] }),
+  q('out-10', 'outdoors', 'Catch the sunset', 'Look up today\'s sunset time and be outside for it, wherever you are.', { minutes: 15, boldness: 1, setting: 'outdoor', tags: ['views', 'calm'] }),
+  q('out-11', 'outdoors', 'Windowsill regrow', 'Put a spring onion, celery or lettuce base in a jar of water on a windowsill and watch it regrow.', { minutes: 5, boldness: 1, setting: 'indoor', tags: ['gardening', 'nature'] }),
 
   // social
   q('soc-01', 'social', 'Host a themed potluck', 'Invite friends for a potluck where every dish must fit a silly theme.', { energy: 2, budget: 1, minutes: 180, boldness: 2, social: 'group', setting: 'indoor', tags: ['hosting', 'food'] }),
@@ -99,6 +124,10 @@ const BASE = [
   q('soc-05', 'social', 'Skill swap', 'Trade an hour teaching something you know for an hour learning from a friend.', { minutes: 120, boldness: 2, social: 'group', tags: ['teaching', 'new-skill'] }),
   q('soc-06', 'social', 'Trivia night underdogs', 'Assemble an unlikely team and enter a pub quiz.', { energy: 2, budget: 1, minutes: 150, boldness: 2, social: 'group', setting: 'indoor', tags: ['games', 'new-people'] }),
   q('soc-07', 'social', 'Group photo walk', 'Invite two friends to a photo walk; each of you picks a theme.', { energy: 2, minutes: 90, boldness: 1, social: 'group', setting: 'outdoor', tags: ['photography', 'explore'] }),
+  q('soc-08', 'social', 'Ask a real question', 'Instead of "how are you", ask someone a real question today and listen to the whole answer.', { minutes: 10, boldness: 2, tags: ['connection'] }),
+  q('soc-09', 'social', 'Learn a name', 'Learn the name of someone you see often but never talk to: a barista, a neighbour, a security guard.', { minutes: 5, boldness: 2, tags: ['community', 'new-people'] }),
+  q('soc-10', 'social', 'Group-chat photo prompt', 'Post a prompt in a group chat ("show me the view from where you are") and get everyone to reply.', { minutes: 5, boldness: 1, setting: 'indoor', tags: ['connection', 'games'] }),
+  q('soc-11', 'social', 'Say the compliment out loud', 'Give a stranger a genuine, specific compliment about something they chose, like a book, a jacket or a dog\'s name.', { minutes: 5, boldness: 3, tags: ['public', 'new-people'] }),
 
   // urban
   q('urb-01', 'urban', 'Tourist in your own city', 'Do the most touristy thing in your city that you have always skipped.', { energy: 2, budget: 2, minutes: 180, boldness: 1, setting: 'outdoor', tags: ['explore', 'culture'] }),
@@ -107,6 +136,10 @@ const BASE = [
   q('urb-04', 'urban', 'Rooftop or skyline hunt', 'Find a publicly accessible place with a view over the city at golden hour.', { energy: 2, minutes: 60, boldness: 2, setting: 'outdoor', tags: ['views', 'explore'] }),
   q('urb-05', 'urban', 'Eat on a street you have never walked', 'Pick a street on the map you have never set foot on and eat lunch there.', { energy: 2, budget: 1, minutes: 90, boldness: 2, setting: 'outdoor', tags: ['dining', 'explore'] }),
   q('urb-06', 'urban', 'Ride a line end to end', 'Ride a transit line from first stop to last and get off once halfway.', { budget: 1, minutes: 120, boldness: 2, setting: 'either', tags: ['spontaneous', 'explore'] }),
+  q('urb-07', 'urban', 'Look up', 'Walk one street looking only above the shop fronts. Find three details you never noticed.', { energy: 2, minutes: 15, boldness: 1, setting: 'outdoor', tags: ['explore', 'art'] }),
+  q('urb-08', 'urban', 'The long way home', 'Go home by a route you have never taken, even if it adds five minutes.', { energy: 2, minutes: 15, boldness: 1, setting: 'outdoor', tags: ['explore', 'spontaneous'] }),
+  q('urb-09', 'urban', 'The smallest shop', 'Find the smallest shop or kiosk near you. Buy something small or ask what sells best.', { budget: 1, minutes: 15, boldness: 2, tags: ['explore', 'new-people'] }),
+  q('urb-10', 'urban', 'Platform stories', 'At your next station or stop, people-watch for ten minutes and write one stranger\'s imagined backstory.', { minutes: 10, boldness: 1, tags: ['writing', 'curious'] }),
 
   // wellness
   q('well-01', 'wellness', 'Digital sunset', 'Switch off all screens two hours before bed and do something analogue.', { minutes: 120, boldness: 2, setting: 'indoor', tags: ['calm', 'mindful'] }),
@@ -116,6 +149,10 @@ const BASE = [
   q('well-05', 'wellness', 'Gratitude jar', 'Write down 20 things you are grateful for and put them in a jar.', { minutes: 20, boldness: 1, setting: 'indoor', tags: ['gratitude', 'mindful'] }),
   q('well-06', 'wellness', 'Dance like nobody is watching', 'Play three songs and dance to all of them, start to finish.', { energy: 2, minutes: 15, boldness: 1, setting: 'indoor', tags: ['body', 'silly'] }),
   q('well-07', 'wellness', 'Breathwork break', 'Try ten minutes of box breathing in a place you have never sat before.', { minutes: 10, boldness: 1, tags: ['calm', 'mindful'] }),
+  q('well-08', 'wellness', 'Ten-minute stretch', 'Follow a ten-minute stretching routine. A desk or a sofa is fine.', { energy: 2, minutes: 10, boldness: 1, setting: 'indoor', tags: ['body', 'calm'] }),
+  q('well-09', 'wellness', 'Phone in another room', 'Put your phone in another room for 15 minutes and do nothing on purpose.', { minutes: 15, boldness: 2, setting: 'indoor', tags: ['calm', 'mindful'] }),
+  q('well-10', 'wellness', 'Body scan', 'Lie down and slowly move your attention from your toes to your head over ten minutes.', { minutes: 10, boldness: 1, setting: 'indoor', tags: ['mindful', 'calm'] }),
+  q('well-11', 'wellness', 'Slow lap of the block', 'Walk once around the block at half your normal speed. Notice every smell.', { minutes: 15, boldness: 1, setting: 'outdoor', tags: ['mindful', 'calm'] }),
 ];
 
 

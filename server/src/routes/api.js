@@ -53,7 +53,12 @@ export default async function api(app, { service }) {
         properties: { preferences, count: { type: 'integer', minimum: 1, maximum: 5 } },
       },
     },
-  }, async (req) => ({ quests: service.previewQuests(req.body.preferences ?? {}, req.body.count ?? 3) }));
+  }, async (req) => ({
+    quests: service.previewQuests(req.body.preferences ?? {}, req.body.count ?? 3),
+    // How many quests a day these answers can sustain; the plan picker warns
+    // when a plan promises more.
+    capacity: service.previewCapacity(req.body.preferences ?? {}),
+  }));
 
   app.post('/subscriptions', {
     schema: {

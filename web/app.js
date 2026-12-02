@@ -306,10 +306,21 @@ async function submitQuiz() {
     } catch (e) { toast(e.message); }
     return;
   }
+  try {
+    state.capacity = (await api('/recommendations', { method: 'POST', body: { preferences: quizPrefs(), count: 1 } })).capacity;
+  } catch { state.capacity = null; }
   renderPlanPick($('#signup-plans'), state.pendingPlan, (id) => { state.pendingPlan = id; });
   $('#signup-error').textContent = '';
   $('#signup').showModal();
   $('#signup-name').focus();
+}
+
+// Warn before someone picks a plan that promises more quests a day than
+// their answers can supply. `cap` comes from the API (capacity.perDay).
+function planWarning(p, cap) {
+  if (!cap || p.questsPerDay <= cap.perDay) return null;
+  const fit = cap.perDay < 1 ? 'Fewer than 1 quest a day fits' : `Only about ${Math.floor(cap.perDay)} a day fit`;
+  return el('small', { class: 'po-warn', text: `${fit} your answers. More time or budget gives more.` });
 }
 
 function renderPlanPick(container, selected, onPick) {
@@ -317,7 +328,7 @@ function renderPlanPick(container, selected, onPick) {
   container.replaceChildren(...(legend ? [legend] : []), ...state.plans.map((p) => el('button', {
     type: 'button', class: 'plan-opt', 'aria-pressed': String(p.id === selected),
     onclick: () => { onPick(p.id); renderPlanPick(container, p.id, onPick); },
-  }, el('div', {}, el('strong', { text: p.name }), el('small', { text: planFeatures(p).slice(0, 2).join(' · ') })),
+  }, el('div', {}, el('strong', { text: p.name }), el('small', { text: planFeatures(p).slice(0, 2).join(' · ') }), planWarning(p, state.capacity)),
     el('span', { class: 'po-price', text: p.priceMonthly ? `$${p.priceMonthly}/mo` : 'Free' }))));
 }
 
@@ -591,7 +602,7 @@ function openPlans() {
         await refreshDashboard();
       } catch (e) { toast(e.message); }
     },
-  }, el('div', {}, el('strong', { text: p.name }), el('small', { text: planFeatures(p).slice(0, 2).join(' · ') })),
+  }, el('div', {}, el('strong', { text: p.name }), el('small', { text: planFeatures(p).slice(0, 2).join(' · ') }), planWarning(p, state.today?.capacity)),
     el('span', { class: 'po-price', text: p.id === state.user.plan ? 'Current' : p.priceMonthly ? `$${p.priceMonthly}/mo` : 'Free' }))));
   render();
   $('#plans-dialog').showModal();

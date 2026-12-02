@@ -112,8 +112,12 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 2. **Scoring**: interest match (+3). Trait boosts on categories and tags (for example, `foodie` boosts food and cooking). Distance from the preferred energy level, where overshooting costs more than undershooting. Boldness rewards a match or one notch of stretch. Small bonuses for social and setting fit, and for making good use of the available time.
 3. **Variety**: a small seeded random jitter, so picks change day to day but stay the same within a day.
 4. **Diversity**: at most one quest per category until the list is full.
-5. **Templates**: 24 of the 63 base quests are templates with a variable, for example "Cook a dish from {country}" with 15 countries. They expand into 231 quests (`server/src/data/quests.js`). Variants count as different quests, but a list holds at most one variant of a template, the same template doesn't come back within 3 days, and a reroll skips the siblings of what it replaces.
+5. **Templates**: 24 of the 99 base quests are templates with a variable, for example "Cook a dish from {country}" with 15 countries. Together they make 267 quests (`server/src/data/quests.js`). Variants count as different quests, but a list holds at most one variant of a template, the same template doesn't come back within 3 days, and a reroll skips the siblings of what it replaces.
 6. **Repeats**: quests the user has never done come first. Once those run out, quests done 60+ days ago come back, then 21+, then 7+. A quest never repeats within 7 days.
+
+## Capacity and plan warnings
+
+`dailyCapacity(prefs)` in the engine estimates how many quests a day a profile can sustain once new quests run out: a single quest can come back every 7 days, a template every 3. In a 60-day simulation it was within 0.1 a day of what a Legend user actually got. The sign-up and plan dialogs warn when a plan promises more quests a day than this. `test/catalogue.test.js` fails if any combination of quiz answers can't sustain 1 a day, or if a 15-minute profile fits fewer than 20 base quests.
 
 ## Days, limits and streaks
 
