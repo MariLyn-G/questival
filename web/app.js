@@ -121,7 +121,7 @@ async function renderHero() {
     if (a) {
       $('#hero-cat').textContent = cat(a.category).label;
       $('#hero-cat').style.setProperty('background', cat(a.category).color);
-      $('#hero-code').textContent = `Quest ${a.id.toUpperCase()}`;
+      $('#hero-code').textContent = `Quest ${(a.template ?? a.id).toUpperCase()}`;
       $('#hero-title').textContent = a.title;
       $('#hero-meta').replaceChildren(...metaRow(a));
       $('#hero-xp').textContent = `+${a.xp} XP`;

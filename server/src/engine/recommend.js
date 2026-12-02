@@ -2,7 +2,7 @@
 // characteristics, then picks a diverse top-N. Pure and synchronous: about
 // 60 quests x a handful of arithmetic ops, i.e. microseconds per call.
 
-import { QUESTS, CATEGORIES } from '../data/quests.js';
+import { QUESTS, CATEGORIES, QUEST_BY_ID } from '../data/quests.js';
 
 export const TRAITS = {
   introvert: { reason: 'Works well for introverts', categories: { wellness: 1, creative: 1, learning: 0.5 }, tags: { calm: 1, writing: 0.5 }, socialBias: 'solo' },
@@ -139,6 +139,12 @@ export function scoreQuest(quest, prefs) {
 // A plain 60-day cooldown would leave most users with an empty list for weeks
 // once they've done every quest that fits them.
 export const REPEAT_TIERS = [60, 21, 7];
+// Variants of one template ("Cook a dish from Peru", "... from Korea") count
+// as different quests, but two of them shouldn't come within a few days of
+// each other, and a list never holds two of them.
+export const TEMPLATE_GAP_DAYS = 3;
+
+const templateOf = (id) => QUEST_BY_ID.get(id)?.template ?? id;
 
 function repeatTier(lastDay, today) {
   if (!lastDay || !today) return 0;
@@ -153,9 +159,18 @@ function repeatTier(lastDay, today) {
  */
 export function recommend(prefs, { seed = 'anon', count = 3, exclude = new Set(), lastDone = new Map(), today = null } = {}) {
   const rand = mulberry32(hashString(seed));
+  // Excluding a quest (today's list, a reroll) also excludes its siblings.
+  const excludedTemplates = new Set([...exclude].map(templateOf));
+  const templateLast = new Map();
+  for (const [id, day] of lastDone) {
+    const t = templateOf(id);
+    if (!templateLast.has(t) || templateLast.get(t) < day) templateLast.set(t, day);
+  }
   const scored = [];
   for (const quest of QUESTS) {
-    if (exclude.has(quest.id)) continue;
+    if (exclude.has(quest.id) || excludedTemplates.has(quest.template)) continue;
+    const tLast = templateLast.get(quest.template);
+    if (tLast && today && dayDiff(tLast, today) < TEMPLATE_GAP_DAYS) continue;
     const last = lastDone.get(quest.id);
     const tier = repeatTier(last, today);
     if (tier == null) continue;
@@ -171,15 +186,17 @@ export function recommend(prefs, { seed = 'anon', count = 3, exclude = new Set()
   // per category until that tier runs out.
   const picked = [];
   const usedCats = new Set();
+  const usedTemplates = new Set();
   const tiers = [...new Set(scored.map((x) => x.tier))];
   for (const tier of tiers) {
     for (const pass of [true, false]) {
       for (const item of scored) {
         if (picked.length >= count) break;
-        if (item.tier !== tier || picked.includes(item)) continue;
+        if (item.tier !== tier || picked.includes(item) || usedTemplates.has(item.quest.template)) continue;
         if (pass && usedCats.has(item.quest.category)) continue;
         picked.push(item);
         usedCats.add(item.quest.category);
+        usedTemplates.add(item.quest.template);
       }
     }
   }

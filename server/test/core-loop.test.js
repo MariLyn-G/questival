@@ -68,37 +68,58 @@ test('time zone is validated and can only change once a week', async () => {
   assert.equal((await call('PUT', `/api/users/${user.id}/timezone`, { timeZone: 'Etc/GMT+12' })).status, 200);
 });
 
+const templateOf = (id) => id.split('.')[0];
+
 test('quests repeat after a cooldown instead of running out', async () => {
   at('2026-12-02T12:00:00Z');
-  // A narrow profile: only about a dozen quests fit it.
+  // A narrow profile: only 12 base quests fit it.
   const user = await subscribe({ preferences: { budget: 1, minutes: 30, setting: 'indoor' } });
   const done = [];
-  for (let day = 0; day < 45; day++) {
-    const { quest } = await completeFirstOpen(user.id);
+  for (let day = 0; day < 90; day++) {
+    const { quest } = await completeFirstOpen(user.id); // asserts there is one every day
     done.push(quest.id);
     addDays(1);
   }
   const distinct = new Set(done).size;
-  assert.ok(distinct >= 10 && distinct < 45, `repeats happen once fresh quests run out (${distinct} distinct)`);
-  // All fresh quests come before any repeat.
-  const firstRepeat = done.findIndex((id, i) => done.indexOf(id) < i);
-  assert.equal(new Set(done.slice(0, firstRepeat)).size, firstRepeat);
-  assert.equal(firstRepeat, distinct, 'no repeat until every fitting quest has been done once');
-  // Nothing repeats within 7 days.
+  assert.ok(distinct >= 40, `templates give variety (${distinct} distinct in 90 days)`);
+  assert.ok(distinct < 90, 'and quests do repeat once they run out');
   for (let i = 0; i < done.length; i++) {
-    assert.ok(!done.slice(i + 1, i + 7).includes(done[i]), `quest ${done[i]} repeated within a week`);
+    assert.ok(!done.slice(i + 1, i + 7).includes(done[i]), `${done[i]} repeated within a week`);
+    const t = templateOf(done[i]);
+    assert.ok(!done.slice(i + 1, i + 3).some((id) => templateOf(id) === t), `two ${t} variants within 3 days`);
   }
 });
 
 test('repeated quests explain themselves', async () => {
   at('2026-12-02T12:00:00Z');
   const user = await subscribe({ preferences: { budget: 1, minutes: 30, setting: 'indoor' } });
-  for (let day = 0; day < 30; day++) {
+  let reason = null;
+  for (let day = 0; day < 120 && !reason; day++) {
+    const q = (await today(user.id)).body.quests[0];
+    reason = q.reasons.find((r) => /^Done \d+ days ago/.test(r)) ?? null;
     await completeFirstOpen(user.id);
     addDays(1);
   }
-  const q = (await today(user.id)).body.quests[0];
-  assert.match(q.reasons.join(' '), /Done \d+ days ago/);
+  assert.ok(reason, 'a repeat shows when it was last done');
+});
+
+test('a list never holds two variants of one template, and rerolls skip siblings', async () => {
+  at('2026-12-02T12:00:00Z');
+  const user = await subscribe({ plan: 'legend', preferences: { interests: ['food', 'learning', 'creative'], budget: 2, minutes: 1440 } });
+  let t = (await today(user.id)).body;
+  for (let r = 0; r <= 10; r++) {
+    const templates = t.quests.map((q) => templateOf(q.id));
+    assert.equal(new Set(templates).size, templates.length, `duplicate template in ${templates}`);
+    if (r === 10) break;
+    const next = (await call('POST', `/api/users/${user.id}/quests/reroll`)).body;
+    for (const q of next.quests) assert.ok(!templates.includes(templateOf(q.id)), `reroll brought back a sibling of ${q.id}`);
+    t = next;
+  }
+});
+
+test('quest ids from before templates still resolve in history', async () => {
+  const { QUEST_BY_ID } = await import('../src/data/quests.js');
+  assert.match(QUEST_BY_ID.get('food-01').title, /^Cook a dish from /);
 });
 
 test('streak breaks on a missed day without protection', async () => {

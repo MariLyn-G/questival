@@ -34,7 +34,8 @@ export const CATEGORIES = [
   'wellness',
 ];
 
-export const QUESTS = [
+// Base quests. Some become templates below; the rest are used as they are.
+const BASE = [
   // adventure
   q('adv-01', 'adventure', 'Take the first bus you see', 'Hop on the next bus that arrives, ride it 6 stops and explore wherever you land for 30 minutes.', { energy: 2, budget: 1, minutes: 90, boldness: 3, setting: 'outdoor', social: 'either', tags: ['spontaneous', 'explore'] }),
   q('adv-02', 'adventure', 'Sunrise mission', 'Wake up before dawn and watch the sunrise from the highest point you can reach on foot.', { energy: 2, minutes: 90, boldness: 2, setting: 'outdoor', tags: ['early', 'views'] }),
@@ -117,4 +118,150 @@ export const QUESTS = [
   q('well-07', 'wellness', 'Breathwork break', 'Try ten minutes of box breathing in a place you have never sat before.', { minutes: 10, boldness: 1, tags: ['calm', 'mindful'] }),
 ];
 
+
+// ---------------------------------------------------------------------------
+// Templates. Each entry replaces a base quest's title and description and
+// expands into one quest per value, so "Cook a dish from {country}" becomes
+// 15 quests. Variants keep the base quest's energy, budget, time and tags.
+// Every value has to read naturally in both sentences.
+const TEMPLATES = {
+  'adv-03': {
+    title: 'Rule walk: {rule}', description: 'Walk for 45 minutes and let one rule pick every turn: {rule}.',
+    values: ['flip a coin at each corner', 'turn toward anything red', 'follow the sound of water or birds', 'turn toward the tallest building', 'take every second left', 'walk toward the sun', 'follow the oldest-looking street'],
+  },
+  'adv-05': {
+    title: 'Try {sport} for the first time', description: 'Book a beginner or drop-in session for {sport}. Nobody expects you to be good at it.',
+    values: ['indoor climbing', 'fencing', 'archery', 'bouldering', 'boxing', 'squash', 'aerial yoga', 'ice skating', 'roller skating', 'table tennis', 'trampolining', 'badminton'],
+  },
+  'adv-07': {
+    title: 'Map a secret {spot}', description: 'Find a hidden {spot} in your area that most people walk past, and give it a name.',
+    values: ['bench', 'alley', 'viewpoint', 'staircase', 'courtyard', 'mural', 'garden', 'shortcut'],
+  },
+  'cre-01': {
+    title: 'Blind contour drawing: {subject}', description: 'Draw {subject} without looking at the paper. Frame the funniest result.',
+    values: ['a friend\'s face', 'your own hand', 'your shoes', 'a houseplant', 'your breakfast', 'a pet', 'the view from your window', 'your favourite mug'],
+  },
+  'cre-03': {
+    title: 'Six-word stories: {theme}', description: 'Write ten six-word stories about {theme}. Share your favourite with someone.',
+    values: ['your life', 'your hometown', 'your first job', 'your worst holiday', 'your best friend', 'today', 'a mistake you learned from', 'the food you grew up with'],
+  },
+  'cre-05': {
+    title: 'Write a song about {topic} in an hour', description: 'Pick three chords or a free beat and write a full song about {topic}. One hour, no rewrites.',
+    values: ['your commute', 'your fridge', 'today\'s weather', 'a neighbour\'s cat', 'Mondays', 'your first phone', 'a lost sock', 'your street'],
+  },
+  'cre-07': {
+    title: 'Photo hunt: {hunt}', description: 'In one walk, photograph {hunt}. Make a grid of the results.',
+    values: ['the letters of your name, in order', 'ten yellow things', 'the numbers 1 to 10', 'five faces hiding in objects', 'twelve circles', 'eight interesting doors', 'six good shadows'],
+  },
+  'cre-09': {
+    title: 'Design packaging for {product}', description: 'Sketch the box, the logo and the slogan for {product}.',
+    values: ['a gadget that fixes a tiny daily annoyance', 'a bottled version of your favourite smell', 'canned sunshine', 'a cereal for night owls', 'a pill that makes Mondays shorter', 'a sauce named after your street'],
+  },
+  'food-01': {
+    title: 'Cook a dish from {country}', description: 'Find a traditional recipe from {country} and cook it. Bonus: eat it with music from there.',
+    values: ['Ethiopia', 'Georgia', 'Peru', 'Vietnam', 'Lebanon', 'Nigeria', 'Korea', 'Portugal', 'Sri Lanka', 'Mexico', 'Turkey', 'Morocco', 'Jamaica', 'Poland', 'Indonesia'],
+  },
+  'food-06': {
+    title: 'Three-ingredient {ingredient}', description: 'Cook a meal built around {ingredient}, using only three ingredients in total (salt and oil are free).',
+    values: ['eggs', 'rice', 'potatoes', 'beans', 'pasta', 'bread', 'tomatoes', 'chickpeas', 'oats'],
+  },
+  'kind-01': {
+    title: 'Compliment notes {where}', description: 'Leave five handwritten compliment notes {where} for strangers to find.',
+    values: ['in library books', 'on café tables', 'at a bus stop', 'in a park', 'at your workplace', 'in a laundrette', 'on a community noticeboard'],
+  },
+  'kind-02': {
+    title: 'Thank {person}', description: 'Send a real thank-you message to {person} who made a difference to you. Say what they did and what it changed.',
+    values: ['a past teacher', 'an old boss', 'a coach', 'a neighbour', 'a doctor or nurse', 'a librarian', 'an old classmate', 'a shopkeeper you see often'],
+  },
+  'learn-01': {
+    title: 'Learn 20 words of {language}', description: 'Learn enough {language} to introduce yourself and order food. Say it out loud to someone.',
+    values: ['Swahili', 'Icelandic', 'Tagalog', 'Welsh', 'Turkish', 'Hindi', 'Greek', 'Korean', 'Portuguese', 'Polish', 'Arabic', 'Finnish', 'Japanese', 'Hebrew'],
+  },
+  'learn-02': {
+    title: 'Teach-back: {topic}', description: 'Watch a lecture or read a long article on {topic}, then explain it to a friend in five minutes.',
+    values: ['black holes', 'how bees navigate', 'the history of salt', 'how vaccines work', 'game theory', 'why the sky is blue', 'how bridges stay up', 'the Silk Road', 'octopus intelligence', 'how money is created'],
+  },
+  'learn-03': {
+    title: 'Museum speedrun: {museum}', description: 'Visit {museum} and find the one object you think is most underrated. Learn everything about it.',
+    values: ['an art museum', 'a science museum', 'a local history museum', 'a natural history museum', 'a design museum', 'a small museum you have never heard of'],
+  },
+  'learn-07': {
+    title: 'Learn {skill}', description: 'Practise until you can show it to a friend: {skill}.',
+    values: ['a card trick', 'to juggle three balls', 'the bowline knot', 'to fold an origami crane', 'a coin roll across your knuckles', 'to whistle with your fingers', 'the first layer of a Rubik\'s cube'],
+  },
+  'out-02': {
+    title: 'Identify ten {thing}', description: 'Identify ten different {thing} in your neighbourhood using an app or a field guide.',
+    values: ['trees', 'birds', 'wildflowers', 'mosses and lichens', 'insects', 'types of cloud'],
+  },
+  'out-05': {
+    title: 'Plant {plant}', description: 'Plant {plant} and commit to keeping it alive for a month.',
+    values: ['a herb', 'sunflower seeds', 'a tomato plant', 'a tree sapling', 'bulbs for spring', 'wildflower seeds for bees', 'a cutting from a friend\'s plant'],
+  },
+  'soc-01': {
+    title: 'Host a potluck: {theme}', description: 'Invite friends for a potluck where every dish has to fit the theme: {theme}.',
+    values: ['food from your childhood', 'only yellow food', 'breakfast for dinner', 'food from one film', 'everything on a stick', 'tiny food', 'a country none of you has visited'],
+  },
+  'soc-02': {
+    title: 'Talk to a stranger', description: 'Start a real conversation with a stranger and find out {question}.',
+    values: ['one surprising thing about them', 'their favourite place in the city', 'the best advice they have been given', 'what they are looking forward to this week', 'what they wanted to be as a kid', 'the best thing they ate recently'],
+  },
+  'soc-07': {
+    title: 'Group photo walk: {theme}', description: 'Invite two friends on a photo walk. Everyone shoots the theme: {theme}. Compare at the end.',
+    values: ['reflections', 'old signs', 'strangers\' dogs', 'the colour blue', 'things that are lost', 'symmetry'],
+  },
+  'urb-02': {
+    title: 'Street-art safari: {area}', description: 'Find five murals or pieces of street art {area} and find out who made them.',
+    values: ['near your home', 'near your work', 'in a neighbourhood you rarely visit', 'along one long street', 'near a train station'],
+  },
+  'urb-03': {
+    title: 'Borrow from the {section} shelf', description: 'Get a library card if you need one and borrow a book from the {section} shelf. Read at least one chapter there.',
+    values: ['poetry', 'local history', 'graphic novel', 'philosophy', 'science', 'cookbook', 'travel'],
+  },
+  'well-04': {
+    title: 'First {class} class', description: 'Drop into a {class} class for the first time. Stand at the back if you like.',
+    values: ['yoga', 'pilates', 'tai chi', 'salsa', 'swing dance', 'spin', 'barre', 'Zumba'],
+  },
+};
+
+// "the best advice they have been given" -> "the-best-advice-they". Cut at a
+// word boundary so ids stay readable.
+function slug(v) {
+  const full = v.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  if (full.length <= 24) return full;
+  const cut = full.slice(0, 25);
+  return cut.slice(0, cut.lastIndexOf('-'));
+}
+
+function expand(base) {
+  const t = TEMPLATES[base.id];
+  if (!t) return [{ ...base, template: base.id }];
+  const fill = (text, v) => text.replace(/\{[a-z]+\}/g, v);
+  // A title may leave out the variable (e.g. "Talk to a stranger").
+  const label = (v) => v.charAt(0).toUpperCase() + v.slice(1);
+  return t.values.map((v) => ({
+    ...base,
+    id: `${base.id}.${slug(v)}`,
+    template: base.id,
+    variant: label(v),
+    title: fill(t.title, v),
+    description: fill(t.description, v),
+  }));
+}
+
+/** Every concrete quest, templates expanded. This is what gets recommended. */
+export const QUESTS = BASE.flatMap(expand);
+
+/** One quest per base or template, for browsing (the landing page gallery). */
+export const CATALOGUE = BASE.map((b) => expand(b)[0]);
+
+export const TEMPLATE_COUNT = BASE.length;
+
 export const QUEST_BY_ID = new Map(QUESTS.map((x) => [x.id, x]));
+// Completions recorded before a quest became a template use the base id.
+// Map those to the first variant so the log still shows them.
+for (const b of BASE) if (!QUEST_BY_ID.has(b.id)) QUEST_BY_ID.set(b.id, expand(b)[0]);
+
+if (QUEST_BY_ID.size !== QUESTS.length + Object.keys(TEMPLATES).length) {
+  throw new Error('Duplicate quest ids after expanding templates');
+}
+for (const id of Object.keys(TEMPLATES)) if (!BASE.some((b) => b.id === id)) throw new Error(`Template for unknown quest ${id}`);

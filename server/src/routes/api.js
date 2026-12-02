@@ -1,4 +1,4 @@
-import { CATEGORIES, QUESTS } from '../data/quests.js';
+import { CATALOGUE, CATEGORIES, QUESTS, TEMPLATE_COUNT } from '../data/quests.js';
 import { ADDONS, DELIVERY, TRAITS } from '../engine/recommend.js';
 import { EmailTakenError } from '../store/db.js';
 
@@ -32,6 +32,7 @@ export default async function api(app, { service }) {
     categories: CATEGORIES,
     traits: Object.keys(TRAITS),
     questCount: QUESTS.length,
+    templateCount: TEMPLATE_COUNT,
     delivery: DELIVERY,
     addons: Object.values(ADDONS),
   }));
@@ -40,7 +41,8 @@ export default async function api(app, { service }) {
 
   app.get('/quests', async (req, reply) => {
     reply.header('cache-control', 'public, max-age=300');
-    return QUESTS;
+    // One per base quest or template, for browsing. Variants are not listed.
+    return CATALOGUE;
   });
 
   app.post('/recommendations', {
@@ -104,7 +106,7 @@ export default async function api(app, { service }) {
       params: {
         type: 'object',
         required: ['id', 'questId'],
-        properties: { id: { type: 'string', format: 'uuid' }, questId: { type: 'string', maxLength: 20 } },
+        properties: { id: { type: 'string', format: 'uuid' }, questId: { type: 'string', maxLength: 48 } },
       },
       // Optional: a short note about how it went, shown in the quest log.
       body: {
