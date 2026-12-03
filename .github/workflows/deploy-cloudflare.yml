@@ -1,0 +1,65 @@
+name: Deploy to Cloudflare
+
+# Manual only: run it from the Actions tab when you want to ship.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-cloudflare
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            cloudflare/package-lock.json
+
+      - name: Test the server
+        working-directory: server
+        run: npm ci && npm test
+
+      - name: Install wrangler
+        working-directory: cloudflare
+        run: npm ci
+
+      # Runtime settings go up with the deploy as Worker secrets, so they are
+      # only ever stored in GitHub and Cloudflare. JSON keeps values literal.
+      - name: Write secrets file
+        working-directory: cloudflare
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PHOTO_S3_ENDPOINT: ${{ secrets.PHOTO_S3_ENDPOINT }}
+          PHOTO_S3_BUCKET: ${{ secrets.PHOTO_S3_BUCKET }}
+          PHOTO_S3_ACCESS_KEY_ID: ${{ secrets.PHOTO_S3_ACCESS_KEY_ID }}
+          PHOTO_S3_SECRET_ACCESS_KEY: ${{ secrets.PHOTO_S3_SECRET_ACCESS_KEY }}
+        run: |
+          umask 077
+          node -e '
+            const keys = ["DATABASE_URL","PHOTO_S3_ENDPOINT","PHOTO_S3_BUCKET","PHOTO_S3_ACCESS_KEY_ID","PHOTO_S3_SECRET_ACCESS_KEY"];
+            const missing = keys.filter((k) => !process.env[k]);
+            if (missing.length) { console.error("Missing GitHub secrets: " + missing.join(", ")); process.exit(1); }
+            require("fs").writeFileSync(process.env.RUNNER_TEMP + "/secrets.json", JSON.stringify(Object.fromEntries(keys.map((k) => [k, process.env[k]]))));
+          '
+
+      - name: Deploy (builds the server image with Docker)
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy --secrets-file "$RUNNER_TEMP/secrets.json"
+
+      - name: Remove secrets file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/secrets.json"

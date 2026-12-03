@@ -6,12 +6,14 @@
 // home), and it caps the size we store and serve.
 //
 // Storage is behind a small interface (put / read / remove). Local disk works
-// for development and a single server. With several servers or hosts, add an
-// S3/R2 implementation of the same three methods and pick it in createPhotoStore.
+// for development and a single server. S3-compatible storage (Cloudflare R2,
+// AWS S3, MinIO) is used when PHOTO_S3_BUCKET is set, and is required where the
+// disk doesn't survive restarts, such as Cloudflare Containers.
 
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { AwsClient } from 'aws4fetch';
 import sharp from 'sharp';
 
 export const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
@@ -90,6 +92,59 @@ class LocalPhotoStore {
   }
 }
 
-export function createPhotoStore(dir = process.env.PHOTO_DIR ?? path.resolve('data/photos')) {
-  return new LocalPhotoStore(dir);
+// Talks to any S3-compatible API with signed requests (SigV4).
+export class S3PhotoStore {
+  constructor({ endpoint, bucket, accessKeyId, secretAccessKey, region = 'auto' }) {
+    if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) {
+      throw new Error('S3 photo storage needs PHOTO_S3_ENDPOINT, PHOTO_S3_BUCKET, PHOTO_S3_ACCESS_KEY_ID and PHOTO_S3_SECRET_ACCESS_KEY');
+    }
+    this.base = `${endpoint.replace(/\/+$/, '')}/${encodeURIComponent(bucket)}`;
+    this.aws = new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region });
+  }
+  #url(userId, photoId, size) {
+    if (!UUID.test(userId) || !UUID.test(photoId) || !(size in SIZES)) throw new PhotoError(404, 'Photo not found');
+    return `${this.base}/${userId}/${photoId}-${size}.webp`;
+  }
+  async #send(url, init, okStatuses = [200]) {
+    const res = await this.aws.fetch(url, init);
+    if (!okStatuses.includes(res.status)) {
+      await res.body?.cancel();
+      const err = new Error(`Photo storage ${init.method} returned ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return res;
+  }
+  async put(userId, { full, thumb }) {
+    const photoId = randomUUID();
+    await Promise.all(Object.entries({ full, thumb }).map(([size, body]) => this.#send(this.#url(userId, photoId, size), {
+      method: 'PUT', body, headers: { 'content-type': 'image/webp' },
+    })));
+    return photoId;
+  }
+  async read(userId, photoId, size = 'full') {
+    try {
+      const res = await this.#send(this.#url(userId, photoId, size), { method: 'GET' });
+      return Buffer.from(await res.arrayBuffer());
+    } catch (e) {
+      if (e.status === 404) throw new PhotoError(404, 'Photo not found');
+      throw e;
+    }
+  }
+  async remove(userId, photoId) {
+    await Promise.all(Object.keys(SIZES).map((s) => this.#send(this.#url(userId, photoId, s), { method: 'DELETE' }, [200, 204, 404])));
+  }
+}
+
+export function createPhotoStore(env = process.env) {
+  if (env.PHOTO_S3_BUCKET) {
+    return new S3PhotoStore({
+      endpoint: env.PHOTO_S3_ENDPOINT,
+      bucket: env.PHOTO_S3_BUCKET,
+      accessKeyId: env.PHOTO_S3_ACCESS_KEY_ID,
+      secretAccessKey: env.PHOTO_S3_SECRET_ACCESS_KEY,
+      region: env.PHOTO_S3_REGION,
+    });
+  }
+  return new LocalPhotoStore(env.PHOTO_DIR ?? path.resolve('data/photos'));
 }

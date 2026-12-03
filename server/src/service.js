@@ -85,12 +85,26 @@ export function createService({ db, cache, photos = null, now = () => new Date()
     };
   }
 
+  // The database holds the daily list; the cache holds a copy. Losing the
+  // cache (a restart, a container going to sleep) must not reset rerolls.
+  async function saveDaily(userId, daily, opts) {
+    const ok = await db.saveDaily(userId, daily.day, { rerolls: daily.rerolls, quests: daily.quests }, opts);
+    if (ok) await cache.set(dailyKey(userId, daily.day), daily, DAILY_TTL);
+    else await cache.del(dailyKey(userId, daily.day));
+    return ok;
+  }
+
   async function getDaily(user, day = dayOf(user)) {
-    let daily = await cache.get(dailyKey(user.id, day));
-    if (!daily) {
-      daily = await buildDaily(user, day);
+    const cached = await cache.get(dailyKey(user.id, day));
+    if (cached) return cached;
+    const saved = await db.getDaily(user.id, day);
+    if (saved) {
+      const daily = { day, rerolls: saved.rerolls, quests: saved.quests, completed: await db.completedOnDay(user.id, day) };
       await cache.set(dailyKey(user.id, day), daily, DAILY_TTL);
+      return daily;
     }
+    const daily = await buildDaily(user, day);
+    await saveDaily(user.id, daily);
     return daily;
   }
 
@@ -98,9 +112,8 @@ export function createService({ db, cache, photos = null, now = () => new Date()
   // quests and the reroll count carry over, otherwise each change would reset
   // the daily quest and reroll limits.
   async function repickDaily(user, day = dayOf(user)) {
-    const current = await cache.get(dailyKey(user.id, day));
-    const daily = await buildDaily(user, day, current?.rerolls ?? 0);
-    await cache.set(dailyKey(user.id, day), daily, DAILY_TTL);
+    const current = await getDaily(user, day);
+    await saveDaily(user.id, await buildDaily(user, day, current.rerolls), { ifRerolls: current.rerolls });
   }
 
   return {
@@ -170,7 +183,9 @@ export function createService({ db, cache, photos = null, now = () => new Date()
       }
       const avoid = current.quests.map((q) => q.id);
       const daily = await buildDaily(user, day, current.rerolls + 1, current.completed, avoid);
-      await cache.set(dailyKey(id, day), daily, DAILY_TTL);
+      if (!(await saveDaily(id, daily, { ifRerolls: current.rerolls }))) {
+        throw new HttpError(409, 'Your quests changed in another tab. Reload and try again.');
+      }
       return hydrate(daily, user);
     },
 

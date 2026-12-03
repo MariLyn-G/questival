@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "questival",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+
+  // web/ is served as static files. Only these paths run the Worker.
+  "assets": {
+    "directory": "../web",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/healthz", "/readyz"]
+  },
+
+  "containers": [
+    {
+      "class_name": "QuestivalApi",
+      // The same image docker compose uses. Wrangler builds it with Docker.
+      "image": "../server/Dockerfile",
+      "image_build_context": "..",
+      // 1/4 vCPU, 1 GiB: room for sharp to resize phone photos.
+      "instance_type": "basic",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "API", "class_name": "QuestivalApi" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["QuestivalApi"] }]
+}

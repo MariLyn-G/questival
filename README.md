@@ -71,6 +71,41 @@ CI (`.github/workflows/test.yml`) runs the suite twice: in memory, and against P
 docker compose up --build --scale api=3      # http://localhost:8080
 ```
 
+### Cloudflare
+
+`cloudflare/` runs the same server image on [Cloudflare Containers](https://developers.cloudflare.com/containers/). A Worker serves `web/` as static files (security headers from `web/_headers`) and forwards `/api/*`, `/healthz` and `/readyz` to one container.
+
+```
+browser ──> Worker ──static──> web/
+              └──/api/*──> container (server/Dockerfile) ──> Postgres (Neon or Supabase)
+                                                         └──> R2 (photos)
+```
+
+The container's disk is wiped every time it stops, and it stops after 15 minutes without requests. So nothing may live on it:
+
+- Data goes to an external Postgres. The daily quest list and reroll count are stored there too (`daily_lists`), not only in the cache, so a restart doesn't reset rerolls.
+- Photos go to R2 through its S3 API.
+- No Redis: the cache and rate limits are in the container's memory. That's why `max_instances` is 1. Running more containers needs Redis (for example Upstash) or rate limiting moved to the Worker.
+- The first request after a sleep waits for the container to start, a few seconds.
+
+One-time setup:
+
+1. Workers Paid plan ($5/month), which Containers need.
+2. A Postgres database. Neon works as is. On Supabase use the session pooler connection string (port 5432), not the transaction pooler: startup migrations take an advisory lock. Add `?sslmode=require`.
+3. An R2 bucket (for example `questival-photos`) and an R2 API token with Object Read & Write on that bucket only. The endpoint is `https://<account-id>.r2.cloudflarestorage.com`.
+4. A Cloudflare API token with the "Edit Cloudflare Workers" template plus Containers edit permission.
+5. GitHub repository secrets: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `DATABASE_URL`, `PHOTO_S3_ENDPOINT`, `PHOTO_S3_BUCKET`, `PHOTO_S3_ACCESS_KEY_ID`, `PHOTO_S3_SECRET_ACCESS_KEY`.
+
+Then run **Actions → Deploy to Cloudflare**. It runs the tests, builds the image with Docker and deploys; the site is at `https://questival.<your-subdomain>.workers.dev`. The secrets go up as Worker secrets with each deploy.
+
+To deploy from your own machine instead (needs Docker running):
+
+```bash
+cd cloudflare && npm install && npx wrangler login && npx wrangler deploy
+```
+
+and set the same five runtime values once with `npx wrangler secret put DATABASE_URL` and so on.
+
 ### Load test
 
 The edge allows only 50 req/s per IP. To test raw capacity, point the test straight at an API process with the app's rate limit off:
@@ -130,7 +165,7 @@ A photo can be added when a quest is completed, or later the same day. `server/s
 - The EXIF orientation is applied first, so portrait photos stay upright.
 - Limits: 8 MB per upload, 40 megapixels after decoding (against decompression bombs), 30 uploads an hour per IP.
 - Photos are stored as `PHOTO_DIR/<userId>/<photoId>-full.webp`. Ids are UUIDs and are checked again before any path is built.
-- Storage is local disk (`PHOTO_DIR`, default `server/data/photos`; a Docker volume in compose). For more than one host, add an S3/R2 class with the same `put` / `read` / `remove` methods.
+- Storage is local disk by default (`PHOTO_DIR`, default `server/data/photos`; a Docker volume in compose). Set `PHOTO_S3_BUCKET`, `PHOTO_S3_ENDPOINT`, `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` to use S3-compatible storage (Cloudflare R2, AWS S3, MinIO) instead. Needed for more than one host, or any host whose disk is wiped on restart.
 - iPhones: the file picker doesn't ask for HEIC, so iOS Safari converts photos to JPEG before upload. The prebuilt sharp can't decode HEIC itself.
 - Access works like the rest of the API: knowing the user id is enough. That's the same gap as everywhere else until real sign-in exists.
 

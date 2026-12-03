@@ -42,7 +42,21 @@ BEGIN
 END $$;
 CREATE INDEX IF NOT EXISTS completions_user_recent ON completions (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS completions_user_day ON completions (user_id, day);
+
+-- Today's quest list and reroll count. The cache holds a copy, but a
+-- container that sleeps or restarts loses its in-memory cache, so the
+-- database is the source of truth.
+CREATE TABLE IF NOT EXISTS daily_lists (
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  day     date NOT NULL,
+  rerolls integer NOT NULL DEFAULT 0,
+  quests  jsonb NOT NULL,
+  PRIMARY KEY (user_id, day)
+);
 `;
+
+// Daily lists older than this are deleted when a new one is saved.
+const DAILY_KEEP_DAYS = 7;
 
 export class EmailTakenError extends Error {}
 
@@ -52,6 +66,7 @@ class MemoryDb {
   users = new Map();
   emails = new Map();
   completions = new Map(); // userId -> [{ questId, day, note, createdAt }]
+  dailies = new Map(); // `${userId}:${day}` -> { rerolls, quests }
 
   async init() {}
   async close() {}
@@ -86,6 +101,22 @@ class MemoryDb {
   }
   #rows(userId) {
     return this.completions.get(userId) ?? [];
+  }
+  async getDaily(userId, day) {
+    const d = this.dailies.get(`${userId}:${day}`);
+    return d ? structuredClone(d) : null;
+  }
+  /**
+   * Save a daily list. With `ifRerolls`, only overwrite a list whose reroll
+   * count still equals it (returns false otherwise), so two parallel rerolls
+   * can't both spend the same reroll.
+   */
+  async saveDaily(userId, day, { rerolls, quests }, { ifRerolls = null } = {}) {
+    const key = `${userId}:${day}`;
+    const cur = this.dailies.get(key);
+    if (ifRerolls != null && cur && cur.rerolls !== ifRerolls) return false;
+    this.dailies.set(key, structuredClone({ rerolls, quests }));
+    return true;
   }
   async lastDoneDays(userId) {
     const m = new Map();
@@ -203,6 +234,22 @@ class PostgresDb {
   async completedOnDay(userId, day) {
     const { rows } = await this.pool.query('SELECT quest_id FROM completions WHERE user_id = $1 AND day = $2', [userId, day]);
     return rows.map((r) => r.quest_id);
+  }
+  async getDaily(userId, day) {
+    const { rows } = await this.pool.query('SELECT rerolls, quests FROM daily_lists WHERE user_id = $1 AND day = $2', [userId, day]);
+    return rows[0] ? { rerolls: rows[0].rerolls, quests: rows[0].quests } : null;
+  }
+  async saveDaily(userId, day, { rerolls, quests }, { ifRerolls = null } = {}) {
+    const { rowCount } = await this.pool.query(
+      `INSERT INTO daily_lists (user_id, day, rerolls, quests) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id, day) DO UPDATE SET rerolls = EXCLUDED.rerolls, quests = EXCLUDED.quests
+       WHERE $5::int IS NULL OR daily_lists.rerolls = $5::int`,
+      [userId, day, rerolls, JSON.stringify(quests), ifRerolls],
+    );
+    if (rowCount && ifRerolls == null) {
+      await this.pool.query(`DELETE FROM daily_lists WHERE user_id = $1 AND day < $2::date - ${DAILY_KEEP_DAYS}`, [userId, day]);
+    }
+    return rowCount > 0;
   }
   async listCompletions(userId, limit = 50) {
     const { rows } = await this.pool.query(

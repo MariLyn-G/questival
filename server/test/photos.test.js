@@ -11,7 +11,7 @@ import { createPhotoStore } from '../src/store/photos.js';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'questival-photos-'));
 const app = await buildApp({
-  logger: false, rateLimitMax: 0, serveStatic: false, db: createDb(null), cache: createCache(null), photos: createPhotoStore(dir),
+  logger: false, rateLimitMax: 0, serveStatic: false, db: createDb(null), cache: createCache(null), photos: createPhotoStore({ PHOTO_DIR: dir }),
 });
 test.after(async () => {
   await app.close();
