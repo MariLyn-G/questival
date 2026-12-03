@@ -71,6 +71,30 @@ CI (`.github/workflows/test.yml`) runs the suite twice: in memory, and against P
 docker compose up --build --scale api=3      # http://localhost:8080
 ```
 
+### Free hosting: Cloudflare Workers + Render
+
+The site runs on the Cloudflare Workers Free plan and the API on a Render free web service. Data is in Supabase (Postgres) and photos in Cloudflare R2.
+
+```
+browser ──> Cloudflare Worker ──static──> web/   (headers from web/_headers)
+                  └──/api/*──> Render: server/Dockerfile ──> Supabase Postgres
+                                                          └──> R2 (photos)
+```
+
+- The Worker (`cloudflare/worker.js`) forwards `/api/*`, `/healthz` and `/readyz` to `API_ORIGIN`, so the site and API share one origin and need no CORS.
+- The API's Render address is public. With `EDGE_SECRET` set, the API refuses every request (except `/healthz`) that lacks the secret header the Worker adds. The Worker also passes the client IP in `x-client-ip`, which the rate limiter uses. Render's own proxies make `X-Forwarded-For` unreliable for this.
+- Render's free instance sleeps after 15 minutes without traffic and takes about a minute to wake. Its disk is wiped on every restart, which is why the daily quest list and reroll count are stored in Postgres (`daily_lists`) and photos in R2.
+- No Redis: the cache and rate limits live in the API's memory. Fine for one instance.
+
+One-time setup:
+
+1. **Secret:** run `openssl rand -hex 32` and keep the output for `EDGE_SECRET` (steps 3 and 4).
+2. **Database:** Supabase project → Connect → Session pooler URI (port 5432, not the transaction pooler: startup migrations take an advisory lock). Add `?sslmode=require&uselibpqcompat=true`.
+3. **API:** Render → New → Blueprint → this repo. `render.yaml` defines the service; fill in `EDGE_SECRET`, `DATABASE_URL`, `PHOTO_S3_ENDPOINT` (`https://<account-id>.r2.cloudflarestorage.com`), `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` (an R2 API token with Object Read & Write on the `questival-photos` bucket only). Note the service URL, e.g. `https://questival-api.onrender.com`.
+4. **Site:** GitHub repository secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `API_ORIGIN` (the Render URL) and `EDGE_SECRET`, then run **Actions → Deploy to Cloudflare**. Or from your machine: `cd cloudflare && npm install && npx wrangler secret put API_ORIGIN && npx wrangler secret put EDGE_SECRET && npx wrangler deploy`.
+
+Render deploys are manual (`autoDeploy: false`): Render dashboard → questival-api → Manual Deploy.
+
 ### Load test
 
 The edge allows only 50 req/s per IP. To test raw capacity, point the test straight at an API process with the app's rate limit off:
@@ -99,6 +123,8 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | GET | `/api/users/:id/quests/today` | Today's personalised quests |
 | POST | `/api/users/:id/quests/reroll` | Reroll unfinished quests (paid plans) |
 | POST | `/api/users/:id/quests/:questId/complete` | Complete a quest, earn XP. Optional body `{ note }` (max 500 chars) |
+| POST | `/api/users/:id/quests/:questId/photo` | Add a photo to a quest completed today (multipart, field `photo`, max 8 MB). Replaces an earlier one |
+| GET | `/api/users/:id/photos/:photoId` | The photo as WebP. `?size=thumb` for 400 px |
 | GET | `/api/users/:id/history` | Completed quests |
 | GET | `/healthz`, `/readyz` | Liveness and readiness (checks DB and Redis) |
 
@@ -118,6 +144,19 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 ## Capacity and plan warnings
 
 `dailyCapacity(prefs)` in the engine estimates how many quests a day a profile can sustain once new quests run out: a single quest can come back every 7 days, a template every 3. In a 60-day simulation it was within 0.1 a day of what a Legend user actually got. The sign-up and plan dialogs warn when a plan promises more quests a day than this. `test/catalogue.test.js` fails if any combination of quiz answers can't sustain 1 a day, or if a 15-minute profile fits fewer than 20 base quests.
+
+## Photos
+
+A photo can be added when a quest is completed, or later the same day. `server/src/store/photos.js`:
+
+- Every upload is decoded and re-encoded as WebP (1600 px and a 400 px thumbnail). Files that don't decode as JPEG, PNG, WebP or AVIF are refused, SVG included.
+- Re-encoding drops all metadata. Phone photos carry the GPS position they were taken at, often the user's home.
+- The EXIF orientation is applied first, so portrait photos stay upright.
+- Limits: 8 MB per upload, 40 megapixels after decoding (against decompression bombs), 30 uploads an hour per IP.
+- Photos are stored as `PHOTO_DIR/<userId>/<photoId>-full.webp`. Ids are UUIDs and are checked again before any path is built.
+- Storage is local disk by default (`PHOTO_DIR`, default `server/data/photos`; a Docker volume in compose). Set `PHOTO_S3_BUCKET`, `PHOTO_S3_ENDPOINT`, `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` to use S3-compatible storage (Cloudflare R2, AWS S3, MinIO) instead. Needed for more than one host, or any host whose disk is wiped on restart.
+- iPhones: the file picker doesn't ask for HEIC, so iOS Safari converts photos to JPEG before upload. The prebuilt sharp can't decode HEIC itself.
+- Access works like the rest of the API: knowing the user id is enough. That's the same gap as everywhere else until real sign-in exists.
 
 ## Days, limits and streaks
 

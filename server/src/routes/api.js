@@ -1,6 +1,8 @@
 import { CATALOGUE, CATEGORIES, QUESTS, TEMPLATE_COUNT } from '../data/quests.js';
 import { ADDONS, DELIVERY, TRAITS } from '../engine/recommend.js';
+import multipart from '@fastify/multipart';
 import { EmailTakenError } from '../store/db.js';
+import { MAX_UPLOAD_BYTES, PhotoError } from '../store/photos.js';
 
 // JSON schemas: Fastify compiles these into fast validators and serialisers.
 const preferences = {
@@ -121,6 +123,56 @@ export default async function api(app, { service }) {
       },
     },
   }, async (req) => service.complete(req.params.id, req.params.questId, req.body?.note ?? null));
+
+  // ---------- photos ----------
+  // One file per request, nothing else in the form.
+  await app.register(multipart, { limits: { fileSize: MAX_UPLOAD_BYTES, files: 1, fields: 0, parts: 1 } });
+
+  const questParams = {
+    type: 'object',
+    required: ['id', 'questId'],
+    properties: { id: { type: 'string', format: 'uuid' }, questId: { type: 'string', maxLength: 48 } },
+  };
+
+  app.post('/users/:id/quests/:questId/photo', {
+    schema: { params: questParams },
+    // Decoding images costs CPU; a person doesn't need more than this.
+    config: { rateLimit: { max: 30, timeWindow: '1 hour' } },
+  }, async (req, reply) => {
+    if (!req.isMultipart()) return reply.code(415).send({ error: 'Send the photo as multipart/form-data' });
+    const file = await req.file();
+    if (!file) return reply.code(400).send({ error: 'No photo in the upload' });
+    let buffer;
+    try {
+      buffer = await file.toBuffer();
+    } catch (e) {
+      if (e.code === 'FST_REQ_FILE_TOO_LARGE') return reply.code(413).send({ error: `Photos can be up to ${MAX_UPLOAD_BYTES / 1024 / 1024} MB` });
+      throw e;
+    }
+    try {
+      return await service.addPhoto(req.params.id, req.params.questId, buffer);
+    } catch (e) {
+      if (e instanceof PhotoError) return reply.code(e.statusCode).send({ error: e.message });
+      throw e;
+    }
+  });
+
+  app.get('/users/:id/photos/:photoId', {
+    schema: {
+      params: { type: 'object', required: ['id', 'photoId'], properties: { id: { type: 'string', format: 'uuid' }, photoId: { type: 'string', format: 'uuid' } } },
+      querystring: { type: 'object', additionalProperties: false, properties: { size: { type: 'string', enum: ['full', 'thumb'] } } },
+    },
+  }, async (req, reply) => {
+    try {
+      const image = await service.getPhoto(req.params.id, req.params.photoId, req.query.size ?? 'full');
+      // A photo id never changes content, so browsers can keep it. "private"
+      // keeps shared caches (CDNs, proxies) from storing it.
+      return reply.type('image/webp').header('cache-control', 'private, max-age=31536000, immutable').send(image);
+    } catch (e) {
+      if (e instanceof PhotoError) return reply.code(e.statusCode).send({ error: e.message });
+      throw e;
+    }
+  });
 
   app.get('/users/:id/history', { schema: { params: userIdParams } }, async (req) => service.history(req.params.id));
 }

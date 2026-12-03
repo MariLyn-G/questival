@@ -18,6 +18,9 @@ services:
       PG_POOL_MAX: 10        # per worker
       RATE_LIMIT_MAX: 1200   # per IP per minute, shared via Redis
       TRUST_PROXY: 1         # one proxy (nginx) in front; take the IP it appends
+    # Completion photos. Shared by the replicas because they run on one host.
+    # Across several hosts, switch to S3/R2 storage (see server/src/store/photos.js).
+    volumes: [photos:/data/photos]
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_started }
@@ -42,3 +45,4 @@ services:
 
 volumes:
   pgdata:
+  photos:

@@ -2,6 +2,7 @@
 // cached so a typical request costs one Redis GET and some arithmetic.
 
 import { QUEST_BY_ID } from './data/quests.js';
+import { processPhoto } from './store/photos.js';
 import { PLANS, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart, normalisePreferences, recommend, todayKey } from './engine/recommend.js';
 
 const USER_TTL = 300; // seconds
@@ -17,7 +18,7 @@ export class HttpError extends Error {
   }
 }
 
-export function createService({ db, cache, now = () => new Date() }) {
+export function createService({ db, cache, photos = null, now = () => new Date() }) {
   const userKey = (id) => `user:${id}`;
   const dailyKey = (id, day) => `daily:${id}:${day}`;
   const planOf = (user) => PLANS[user.plan] ?? PLANS.free;
@@ -84,12 +85,26 @@ export function createService({ db, cache, now = () => new Date() }) {
     };
   }
 
+  // The database holds the daily list; the cache holds a copy. Losing the
+  // cache (a restart, a container going to sleep) must not reset rerolls.
+  async function saveDaily(userId, daily, opts) {
+    const ok = await db.saveDaily(userId, daily.day, { rerolls: daily.rerolls, quests: daily.quests }, opts);
+    if (ok) await cache.set(dailyKey(userId, daily.day), daily, DAILY_TTL);
+    else await cache.del(dailyKey(userId, daily.day));
+    return ok;
+  }
+
   async function getDaily(user, day = dayOf(user)) {
-    let daily = await cache.get(dailyKey(user.id, day));
-    if (!daily) {
-      daily = await buildDaily(user, day);
+    const cached = await cache.get(dailyKey(user.id, day));
+    if (cached) return cached;
+    const saved = await db.getDaily(user.id, day);
+    if (saved) {
+      const daily = { day, rerolls: saved.rerolls, quests: saved.quests, completed: await db.completedOnDay(user.id, day) };
       await cache.set(dailyKey(user.id, day), daily, DAILY_TTL);
+      return daily;
     }
+    const daily = await buildDaily(user, day);
+    await saveDaily(user.id, daily);
     return daily;
   }
 
@@ -97,9 +112,8 @@ export function createService({ db, cache, now = () => new Date() }) {
   // quests and the reroll count carry over, otherwise each change would reset
   // the daily quest and reroll limits.
   async function repickDaily(user, day = dayOf(user)) {
-    const current = await cache.get(dailyKey(user.id, day));
-    const daily = await buildDaily(user, day, current?.rerolls ?? 0);
-    await cache.set(dailyKey(user.id, day), daily, DAILY_TTL);
+    const current = await getDaily(user, day);
+    await saveDaily(user.id, await buildDaily(user, day, current.rerolls), { ifRerolls: current.rerolls });
   }
 
   return {
@@ -169,7 +183,9 @@ export function createService({ db, cache, now = () => new Date() }) {
       }
       const avoid = current.quests.map((q) => q.id);
       const daily = await buildDaily(user, day, current.rerolls + 1, current.completed, avoid);
-      await cache.set(dailyKey(id, day), daily, DAILY_TTL);
+      if (!(await saveDaily(id, daily, { ifRerolls: current.rerolls }))) {
+        throw new HttpError(409, 'Your quests changed in another tab. Reload and try again.');
+      }
       return hydrate(daily, user);
     },
 
@@ -198,7 +214,33 @@ export function createService({ db, cache, now = () => new Date() }) {
     async history(id) {
       await loadUser(id);
       const rows = await db.listCompletions(id);
-      return rows.map((r) => ({ ...r, quest: QUEST_BY_ID.get(r.questId) ?? null }));
+      return rows.map(({ photoId, ...r }) => ({
+        ...r,
+        quest: QUEST_BY_ID.get(r.questId) ?? null,
+        photo: photoId ? { full: `/api/users/${id}/photos/${photoId}`, thumb: `/api/users/${id}/photos/${photoId}?size=thumb` } : null,
+      }));
+    },
+
+    // Attach a photo to a quest completed today. A second upload replaces the first.
+    async addPhoto(id, questId, upload) {
+      const user = await loadUser(id);
+      const day = dayOf(user);
+      if (!(await db.completedOnDay(id, day)).includes(questId)) {
+        throw new HttpError(409, 'Complete the quest first, then add a photo');
+      }
+      const photoId = await photos.put(id, await processPhoto(upload));
+      const result = await db.setCompletionPhoto(id, questId, day, photoId);
+      if (!result) {
+        await photos.remove(id, photoId);
+        throw new HttpError(409, 'Complete the quest first, then add a photo');
+      }
+      if (result.previous) await photos.remove(id, result.previous);
+      return { photo: { full: `/api/users/${id}/photos/${photoId}`, thumb: `/api/users/${id}/photos/${photoId}?size=thumb` } };
+    },
+
+    async getPhoto(id, photoId, size) {
+      await loadUser(id);
+      return photos.read(id, photoId, size);
     },
   };
 }

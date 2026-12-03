@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS completions (
   PRIMARY KEY (user_id, quest_id, day)
 );
 ALTER TABLE completions ADD COLUMN IF NOT EXISTS note text;
+ALTER TABLE completions ADD COLUMN IF NOT EXISTS photo_id uuid;
 -- Older databases keyed completions on (user_id, quest_id), which blocks repeats.
 DO $$
 BEGIN
@@ -41,7 +42,21 @@ BEGIN
 END $$;
 CREATE INDEX IF NOT EXISTS completions_user_recent ON completions (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS completions_user_day ON completions (user_id, day);
+
+-- Today's quest list and reroll count. The cache holds a copy, but a
+-- container that sleeps or restarts loses its in-memory cache, so the
+-- database is the source of truth.
+CREATE TABLE IF NOT EXISTS daily_lists (
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  day     date NOT NULL,
+  rerolls integer NOT NULL DEFAULT 0,
+  quests  jsonb NOT NULL,
+  PRIMARY KEY (user_id, day)
+);
 `;
+
+// Daily lists older than this are deleted when a new one is saved.
+const DAILY_KEEP_DAYS = 7;
 
 export class EmailTakenError extends Error {}
 
@@ -51,6 +66,7 @@ class MemoryDb {
   users = new Map();
   emails = new Map();
   completions = new Map(); // userId -> [{ questId, day, note, createdAt }]
+  dailies = new Map(); // `${userId}:${day}` -> { rerolls, quests }
 
   async init() {}
   async close() {}
@@ -86,6 +102,22 @@ class MemoryDb {
   #rows(userId) {
     return this.completions.get(userId) ?? [];
   }
+  async getDaily(userId, day) {
+    const d = this.dailies.get(`${userId}:${day}`);
+    return d ? structuredClone(d) : null;
+  }
+  /**
+   * Save a daily list. With `ifRerolls`, only overwrite a list whose reroll
+   * count still equals it (returns false otherwise), so two parallel rerolls
+   * can't both spend the same reroll.
+   */
+  async saveDaily(userId, day, { rerolls, quests }, { ifRerolls = null } = {}) {
+    const key = `${userId}:${day}`;
+    const cur = this.dailies.get(key);
+    if (ifRerolls != null && cur && cur.rerolls !== ifRerolls) return false;
+    this.dailies.set(key, structuredClone({ rerolls, quests }));
+    return true;
+  }
   async lastDoneDays(userId) {
     const m = new Map();
     for (const c of this.#rows(userId)) if (!m.has(c.questId) || m.get(c.questId) < c.day) m.set(c.questId, c.day);
@@ -100,6 +132,14 @@ class MemoryDb {
       .slice(0, limit)
       .map((c) => ({ ...c }));
   }
+  /** Attach a photo to a completion. Returns { previous } or null if there is no such completion. */
+  async setCompletionPhoto(userId, questId, day, photoId) {
+    const c = this.#rows(userId).find((r) => r.questId === questId && r.day === day);
+    if (!c) return null;
+    const previous = c.photoId ?? null;
+    c.photoId = photoId;
+    return { previous };
+  }
   async completeQuest(userId, questId, xp, day, { maxPerDay = Infinity, protection = false, note = null } = {}) {
     const u = this.users.get(userId);
     if (!u) return null;
@@ -107,7 +147,7 @@ class MemoryDb {
     if (!rows) this.completions.set(userId, (rows = []));
     if (rows.some((c) => c.questId === questId && c.day === day)) return { user: structuredClone(u), alreadyDone: true };
     if (rows.filter((c) => c.day === day).length >= maxPerDay) return { user: structuredClone(u), limitReached: true };
-    rows.push({ questId, day, note, createdAt: new Date().toISOString() });
+    rows.push({ questId, day, note, photoId: null, createdAt: new Date().toISOString() });
     const { streak, freezeDay } = nextStreak(u, day, protection);
     Object.assign(u, { streak, streakFreezeDay: freezeDay, xp: u.xp + xp });
     if (!u.lastCompletedDay || u.lastCompletedDay < day) u.lastCompletedDay = day;
@@ -195,12 +235,39 @@ class PostgresDb {
     const { rows } = await this.pool.query('SELECT quest_id FROM completions WHERE user_id = $1 AND day = $2', [userId, day]);
     return rows.map((r) => r.quest_id);
   }
+  async getDaily(userId, day) {
+    const { rows } = await this.pool.query('SELECT rerolls, quests FROM daily_lists WHERE user_id = $1 AND day = $2', [userId, day]);
+    return rows[0] ? { rerolls: rows[0].rerolls, quests: rows[0].quests } : null;
+  }
+  async saveDaily(userId, day, { rerolls, quests }, { ifRerolls = null } = {}) {
+    const { rowCount } = await this.pool.query(
+      `INSERT INTO daily_lists (user_id, day, rerolls, quests) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id, day) DO UPDATE SET rerolls = EXCLUDED.rerolls, quests = EXCLUDED.quests
+       WHERE $5::int IS NULL OR daily_lists.rerolls = $5::int`,
+      [userId, day, rerolls, JSON.stringify(quests), ifRerolls],
+    );
+    if (rowCount && ifRerolls == null) {
+      await this.pool.query(`DELETE FROM daily_lists WHERE user_id = $1 AND day < $2::date - ${DAILY_KEEP_DAYS}`, [userId, day]);
+    }
+    return rowCount > 0;
+  }
   async listCompletions(userId, limit = 50) {
     const { rows } = await this.pool.query(
-      'SELECT quest_id, day, note, created_at FROM completions WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2',
+      'SELECT quest_id, day, note, photo_id, created_at FROM completions WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2',
       [userId, limit],
     );
-    return rows.map((r) => ({ questId: r.quest_id, day: isoDay(r.day), note: r.note, createdAt: r.created_at.toISOString() }));
+    return rows.map((r) => ({ questId: r.quest_id, day: isoDay(r.day), note: r.note, photoId: r.photo_id, createdAt: r.created_at.toISOString() }));
+  }
+  async setCompletionPhoto(userId, questId, day, photoId) {
+    // The subquery reads the old value before the update, in one statement.
+    const { rows } = await this.pool.query(
+      `UPDATE completions c SET photo_id = $4
+       FROM (SELECT photo_id FROM completions WHERE user_id = $1 AND quest_id = $2 AND day = $3 FOR UPDATE) old
+       WHERE c.user_id = $1 AND c.quest_id = $2 AND c.day = $3
+       RETURNING old.photo_id AS previous`,
+      [userId, questId, day, photoId],
+    );
+    return rows.length ? { previous: rows[0].previous } : null;
   }
   async completeQuest(userId, questId, xp, day, { maxPerDay = Infinity, protection = false, note = null } = {}) {
     const client = await this.pool.connect();
