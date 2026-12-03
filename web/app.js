@@ -458,12 +458,18 @@ function renderDrop() {
         icon('i-reroll'), 'Reroll', el('span', { class: 'count-tag', text: String(left) })));
   } else if (status === 'active') {
     const note = el('textarea', { class: 'qc-note', id: 'qc-note', rows: '2', maxlength: '500', placeholder: 'How did it go? (optional, shows in your quest log)', 'aria-label': 'Note about this quest' });
-    actions = el('div', { class: 'qc-actions qc-actions-col' }, note,
-      el('button', { type: 'button', class: 'btn btn-ink btn3d', onclick: (e) => complete(q, e.currentTarget, note.value) }, icon('i-check'), 'I did it, mark complete'));
+    const picker = photoPicker();
+    actions = el('div', { class: 'qc-actions qc-actions-col' }, note, picker.node,
+      el('button', { type: 'button', class: 'btn btn-ink btn3d', onclick: (e) => complete(q, e.currentTarget, note.value, picker.file()) }, icon('i-check'), 'I did it, mark complete'));
   } else {
-    actions = el('div', { class: 'done-banner' },
-      el('span', { class: 'orb orb-gold orb-56' }, icon('i-check')),
-      el('div', {}, el('strong', { text: `+${q.xp} XP earned` }), el('span', { text: allDone ? 'All done for today. See you at the next drop.' : 'Nice. Pick your next quest from the deck below.' })));
+    const entry = state.history.find((h) => h.questId === q.id && h.day === state.today.day);
+    actions = el('div', { class: 'qc-actions-col' },
+      el('div', { class: 'done-banner' },
+        el('span', { class: 'orb orb-gold orb-56' }, icon('i-check')),
+        el('div', {}, el('strong', { text: `+${q.xp} XP earned` }), el('span', { text: allDone ? 'All done for today. See you at the next drop.' : 'Nice. Pick your next quest from the deck below.' }))),
+      entry?.photo
+        ? el('a', { class: 'done-photo', href: entry.photo.full, target: '_blank', rel: 'noopener' }, el('img', { src: entry.photo.thumb, alt: `Your photo for ${q.title}` }))
+        : addPhotoLater(q));
   }
 
   const card = el('article', { class: 'quest-card pop' },
@@ -543,6 +549,7 @@ function renderLog() {
   $('#log-list').replaceChildren(...(rows.length ? rows.map((r) => el('li', { class: 'log-item' },
     el('span', { class: 'log-icon', vars: { '--cat': cat(r.quest?.category).color } }, icon(`c-${r.quest?.category ?? 'urban'}`)),
     el('span', { class: 'log-title' }, el('span', { text: r.quest?.title ?? 'Retired quest' }), r.note ? el('span', { class: 'log-note', text: r.note }) : null),
+    r.photo ? el('a', { class: 'log-photo', href: r.photo.full, target: '_blank', rel: 'noopener', 'aria-label': 'Open photo' }, el('img', { src: r.photo.thumb, alt: '', loading: 'lazy' })) : null,
     el('span', { class: 'log-date', text: new Date(`${r.day}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' }) }),
     el('span', { class: 'log-xp', text: r.quest ? `+${r.quest.xp}` : '' })))
     : [el('li', { class: 'log-empty', text: 'Nothing here yet. Finish today\'s quest and it shows up in your log.' })]));
@@ -573,12 +580,80 @@ async function reroll() {
   } catch (e) { toast(e.message); }
 }
 
-async function complete(q, btn, note = '') {
+// ---------- photos ----------
+const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
+// No image/heic here on purpose: iOS then converts iPhone photos to JPEG.
+const PHOTO_TYPES = 'image/jpeg,image/png,image/webp';
+
+function photoPicker() {
+  let chosen = null;
+  let previewUrl = null;
+  const input = el('input', { type: 'file', accept: PHOTO_TYPES, class: 'sr-only', id: 'qc-photo' });
+  const preview = el('img', { class: 'qc-photo-preview', alt: 'Selected photo', hidden: true });
+  const label = el('span', { text: 'Add a photo (optional)' });
+  const clear = el('button', { type: 'button', class: 'qc-photo-clear', hidden: true, 'aria-label': 'Remove photo', text: 'Remove' });
+  const reset = () => {
+    chosen = null;
+    input.value = '';
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = null;
+    preview.hidden = true;
+    clear.hidden = true;
+    label.textContent = 'Add a photo (optional)';
+  };
+  input.addEventListener('change', () => {
+    const f = input.files?.[0];
+    if (!f) return reset();
+    if (f.size > MAX_PHOTO_BYTES) { reset(); return toast('That photo is over 8 MB. Pick a smaller one.'); }
+    chosen = f;
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = URL.createObjectURL(f);
+    preview.src = previewUrl;
+    preview.hidden = false;
+    clear.hidden = false;
+    label.textContent = 'Change photo';
+  });
+  clear.addEventListener('click', reset);
+  const node = el('div', { class: 'qc-photo' },
+    el('label', { for: 'qc-photo', class: 'qc-photo-btn' }, icon('i-spark'), label), input, preview, clear);
+  return { node, file: () => chosen };
+}
+
+async function uploadPhoto(questId, file) {
+  const form = new FormData();
+  form.append('photo', file, file.name || 'photo.jpg');
+  const res = await fetch(`/api/users/${state.user.id}/quests/${encodeURIComponent(questId)}/photo`, { method: 'POST', body: form });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Photo upload failed (${res.status})`);
+  return data;
+}
+
+function addPhotoLater(q) {
+  const input = el('input', { type: 'file', accept: PHOTO_TYPES, class: 'sr-only', id: 'qc-photo-later' });
+  input.addEventListener('change', async () => {
+    const f = input.files?.[0];
+    if (!f) return;
+    if (f.size > MAX_PHOTO_BYTES) return toast('That photo is over 8 MB. Pick a smaller one.');
+    try {
+      toast('Uploading photo...');
+      await uploadPhoto(q.id, f);
+      toast('Photo added to your quest log');
+      await refreshDashboard();
+    } catch (e) { toast(e.message); }
+  });
+  return el('div', { class: 'qc-photo' }, el('label', { for: 'qc-photo-later', class: 'qc-photo-btn' }, icon('i-spark'), 'Add a photo'), input);
+}
+
+async function complete(q, btn, note = '', photo = null) {
   btn.disabled = true;
   try {
     const r = await api(`/users/${state.user.id}/quests/${q.id}/complete`, { method: 'POST', body: note.trim() ? { note: note.trim() } : {} });
     const a = accepted(); a.delete(q.id); setAccepted(a);
     toast(r.xpEarned ? `Quest complete. +${r.xpEarned} XP` : 'Already completed');
+    // The quest counts even if the photo fails; it can be added again after.
+    if (photo) {
+      try { await uploadPhoto(q.id, photo); } catch (e) { toast(`Quest saved, but the photo failed: ${e.message}`); }
+    }
     await refreshDashboard();
     // Keep the finished quest on stage so the reward banner shows.
     state.featuredId = q.id;

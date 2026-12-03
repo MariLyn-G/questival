@@ -2,6 +2,7 @@
 // cached so a typical request costs one Redis GET and some arithmetic.
 
 import { QUEST_BY_ID } from './data/quests.js';
+import { processPhoto } from './store/photos.js';
 import { PLANS, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart, normalisePreferences, recommend, todayKey } from './engine/recommend.js';
 
 const USER_TTL = 300; // seconds
@@ -17,7 +18,7 @@ export class HttpError extends Error {
   }
 }
 
-export function createService({ db, cache, now = () => new Date() }) {
+export function createService({ db, cache, photos = null, now = () => new Date() }) {
   const userKey = (id) => `user:${id}`;
   const dailyKey = (id, day) => `daily:${id}:${day}`;
   const planOf = (user) => PLANS[user.plan] ?? PLANS.free;
@@ -198,7 +199,33 @@ export function createService({ db, cache, now = () => new Date() }) {
     async history(id) {
       await loadUser(id);
       const rows = await db.listCompletions(id);
-      return rows.map((r) => ({ ...r, quest: QUEST_BY_ID.get(r.questId) ?? null }));
+      return rows.map(({ photoId, ...r }) => ({
+        ...r,
+        quest: QUEST_BY_ID.get(r.questId) ?? null,
+        photo: photoId ? { full: `/api/users/${id}/photos/${photoId}`, thumb: `/api/users/${id}/photos/${photoId}?size=thumb` } : null,
+      }));
+    },
+
+    // Attach a photo to a quest completed today. A second upload replaces the first.
+    async addPhoto(id, questId, upload) {
+      const user = await loadUser(id);
+      const day = dayOf(user);
+      if (!(await db.completedOnDay(id, day)).includes(questId)) {
+        throw new HttpError(409, 'Complete the quest first, then add a photo');
+      }
+      const photoId = await photos.put(id, await processPhoto(upload));
+      const result = await db.setCompletionPhoto(id, questId, day, photoId);
+      if (!result) {
+        await photos.remove(id, photoId);
+        throw new HttpError(409, 'Complete the quest first, then add a photo');
+      }
+      if (result.previous) await photos.remove(id, result.previous);
+      return { photo: { full: `/api/users/${id}/photos/${photoId}`, thumb: `/api/users/${id}/photos/${photoId}?size=thumb` } };
+    },
+
+    async getPhoto(id, photoId, size) {
+      await loadUser(id);
+      return photos.read(id, photoId, size);
     },
   };
 }

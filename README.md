@@ -99,6 +99,8 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | GET | `/api/users/:id/quests/today` | Today's personalised quests |
 | POST | `/api/users/:id/quests/reroll` | Reroll unfinished quests (paid plans) |
 | POST | `/api/users/:id/quests/:questId/complete` | Complete a quest, earn XP. Optional body `{ note }` (max 500 chars) |
+| POST | `/api/users/:id/quests/:questId/photo` | Add a photo to a quest completed today (multipart, field `photo`, max 8 MB). Replaces an earlier one |
+| GET | `/api/users/:id/photos/:photoId` | The photo as WebP. `?size=thumb` for 400 px |
 | GET | `/api/users/:id/history` | Completed quests |
 | GET | `/healthz`, `/readyz` | Liveness and readiness (checks DB and Redis) |
 
@@ -118,6 +120,19 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 ## Capacity and plan warnings
 
 `dailyCapacity(prefs)` in the engine estimates how many quests a day a profile can sustain once new quests run out: a single quest can come back every 7 days, a template every 3. In a 60-day simulation it was within 0.1 a day of what a Legend user actually got. The sign-up and plan dialogs warn when a plan promises more quests a day than this. `test/catalogue.test.js` fails if any combination of quiz answers can't sustain 1 a day, or if a 15-minute profile fits fewer than 20 base quests.
+
+## Photos
+
+A photo can be added when a quest is completed, or later the same day. `server/src/store/photos.js`:
+
+- Every upload is decoded and re-encoded as WebP (1600 px and a 400 px thumbnail). Files that don't decode as JPEG, PNG, WebP or AVIF are refused, SVG included.
+- Re-encoding drops all metadata. Phone photos carry the GPS position they were taken at, often the user's home.
+- The EXIF orientation is applied first, so portrait photos stay upright.
+- Limits: 8 MB per upload, 40 megapixels after decoding (against decompression bombs), 30 uploads an hour per IP.
+- Photos are stored as `PHOTO_DIR/<userId>/<photoId>-full.webp`. Ids are UUIDs and are checked again before any path is built.
+- Storage is local disk (`PHOTO_DIR`, default `server/data/photos`; a Docker volume in compose). For more than one host, add an S3/R2 class with the same `put` / `read` / `remove` methods.
+- iPhones: the file picker doesn't ask for HEIC, so iOS Safari converts photos to JPEG before upload. The prebuilt sharp can't decode HEIC itself.
+- Access works like the rest of the API: knowing the user id is enough. That's the same gap as everywhere else until real sign-in exists.
 
 ## Days, limits and streaks
 

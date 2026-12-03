@@ -9,6 +9,7 @@ import api from './routes/api.js';
 import { createService } from './service.js';
 import { createDb } from './store/db.js';
 import { createCache } from './store/cache.js';
+import { createPhotoStore } from './store/photos.js';
 
 const WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../web');
 
@@ -33,6 +34,7 @@ export async function buildApp({
   serveStatic = process.env.SERVE_STATIC !== 'false',
   trustProxy = parseTrustProxy(process.env.TRUST_PROXY),
   now, // clock override for tests
+  photos = createPhotoStore(),
 } = {}) {
   const app = Fastify({
     logger,
@@ -41,11 +43,11 @@ export async function buildApp({
   });
 
   await db.init();
-  const service = createService({ db, cache, ...(now ? { now } : {}) });
+  const service = createService({ db, cache, photos, ...(now ? { now } : {}) });
 
   await app.register(helmet, {
     contentSecurityPolicy: {
-      directives: { defaultSrc: ["'self'"], imgSrc: ["'self'", 'data:'], styleSrc: ["'self'", 'https://fonts.googleapis.com'], fontSrc: ['https://fonts.gstatic.com'] },
+      directives: { defaultSrc: ["'self'"], imgSrc: ["'self'", 'data:', 'blob:'], styleSrc: ["'self'", 'https://fonts.googleapis.com'], fontSrc: ['https://fonts.gstatic.com'] },
     },
   });
 

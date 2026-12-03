@@ -2,3 +2,5 @@ node_modules/
 .env
 .DS_Store
 *.log
+# Uploaded photos in local development
+server/data/
