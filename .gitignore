@@ -7,3 +7,5 @@ server/data/
 # Cloudflare build output
 cloudflare/dist/
 .wrangler/
+cloudflare/.dev.vars
+dump.rdb

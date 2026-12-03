@@ -10,21 +10,9 @@
     "directory": "../web",
     "binding": "ASSETS",
     "run_worker_first": ["/api/*", "/healthz", "/readyz"]
-  },
+  }
 
-  "containers": [
-    {
-      "class_name": "QuestivalApi",
-      // The same image docker compose uses. Wrangler builds it with Docker.
-      "image": "../server/Dockerfile",
-      "image_build_context": "..",
-      // 1/4 vCPU, 1 GiB: room for sharp to resize phone photos.
-      "instance_type": "basic",
-      "max_instances": 1
-    }
-  ],
-  "durable_objects": {
-    "bindings": [{ "name": "API", "class_name": "QuestivalApi" }]
-  },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["QuestivalApi"] }]
+  // Secrets (set with `wrangler secret put` or the deploy workflow):
+  //   API_ORIGIN   where the API runs, e.g. https://questival-api.onrender.com
+  //   EDGE_SECRET  same value as EDGE_SECRET on the API server
 }

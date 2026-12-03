@@ -1,3 +1,5 @@
+import { timingSafeEqual } from 'node:crypto';
+import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -24,6 +26,20 @@ export function parseTrustProxy(v) {
   return v;
 }
 
+// When the API sits on a public host behind an edge proxy (a Cloudflare
+// Worker), EDGE_SECRET makes the API refuse anything that didn't come through
+// that proxy, and lets the proxy tell it the client's IP. Hosts like Render
+// add their own proxies, so X-Forwarded-For alone can't be trusted there.
+function edgeGuard(secret) {
+  const expected = Buffer.from(secret);
+  return (req) => {
+    const given = Buffer.from(String(req.headers['x-edge-secret'] ?? ''));
+    if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
+    const ip = String(req.headers['x-client-ip'] ?? '');
+    return net.isIP(ip) ? ip : 'unknown';
+  };
+}
+
 export async function buildApp({
   db = createDb(),
   cache = createCache(),
@@ -33,6 +49,7 @@ export async function buildApp({
   rateLimitMax = Number(process.env.RATE_LIMIT_MAX ?? 1200),
   serveStatic = process.env.SERVE_STATIC !== 'false',
   trustProxy = parseTrustProxy(process.env.TRUST_PROXY),
+  edgeSecret = process.env.EDGE_SECRET || null,
   now, // clock override for tests
   photos = createPhotoStore(),
 } = {}) {
@@ -51,10 +68,24 @@ export async function buildApp({
     },
   });
 
+  if (edgeSecret) {
+    if (edgeSecret.length < 32) throw new Error('EDGE_SECRET must be at least 32 characters');
+    const check = edgeGuard(edgeSecret);
+    app.decorateRequest('clientIp', null);
+    // Registered before the rate limiter, so its hook sees clientIp.
+    app.addHook('onRequest', async (req, reply) => {
+      if (req.url === '/healthz') return; // the host's health check
+      const ip = check(req);
+      if (!ip) return reply.code(403).send({ error: 'Forbidden' });
+      req.clientIp = ip;
+    });
+  }
+
   if (rateLimitMax > 0) {
     await app.register(rateLimit, {
       max: rateLimitMax, // per IP per minute
       timeWindow: '1 minute',
+      keyGenerator: (req) => req.clientIp ?? req.ip,
       ...(cache.redis ? { redis: cache.redis } : {}),
       allowList: (req) => req.url === '/healthz',
     });

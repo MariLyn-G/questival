@@ -71,40 +71,29 @@ CI (`.github/workflows/test.yml`) runs the suite twice: in memory, and against P
 docker compose up --build --scale api=3      # http://localhost:8080
 ```
 
-### Cloudflare
+### Free hosting: Cloudflare Workers + Render
 
-`cloudflare/` runs the same server image on [Cloudflare Containers](https://developers.cloudflare.com/containers/). A Worker serves `web/` as static files (security headers from `web/_headers`) and forwards `/api/*`, `/healthz` and `/readyz` to one container.
+The site runs on the Cloudflare Workers Free plan and the API on a Render free web service. Data is in Supabase (Postgres) and photos in Cloudflare R2.
 
 ```
-browser ──> Worker ──static──> web/
-              └──/api/*──> container (server/Dockerfile) ──> Postgres (Neon or Supabase)
-                                                         └──> R2 (photos)
+browser ──> Cloudflare Worker ──static──> web/   (headers from web/_headers)
+                  └──/api/*──> Render: server/Dockerfile ──> Supabase Postgres
+                                                          └──> R2 (photos)
 ```
 
-The container's disk is wiped every time it stops, and it stops after 15 minutes without requests. So nothing may live on it:
-
-- Data goes to an external Postgres. The daily quest list and reroll count are stored there too (`daily_lists`), not only in the cache, so a restart doesn't reset rerolls.
-- Photos go to R2 through its S3 API.
-- No Redis: the cache and rate limits are in the container's memory. That's why `max_instances` is 1. Running more containers needs Redis (for example Upstash) or rate limiting moved to the Worker.
-- The first request after a sleep waits for the container to start, a few seconds.
+- The Worker (`cloudflare/worker.js`) forwards `/api/*`, `/healthz` and `/readyz` to `API_ORIGIN`, so the site and API share one origin and need no CORS.
+- The API's Render address is public. With `EDGE_SECRET` set, the API refuses every request (except `/healthz`) that lacks the secret header the Worker adds. The Worker also passes the client IP in `x-client-ip`, which the rate limiter uses. Render's own proxies make `X-Forwarded-For` unreliable for this.
+- Render's free instance sleeps after 15 minutes without traffic and takes about a minute to wake. Its disk is wiped on every restart, which is why the daily quest list and reroll count are stored in Postgres (`daily_lists`) and photos in R2.
+- No Redis: the cache and rate limits live in the API's memory. Fine for one instance.
 
 One-time setup:
 
-1. Workers Paid plan ($5/month), which Containers need.
-2. A Postgres database. Neon works as is. On Supabase use the session pooler connection string (port 5432), not the transaction pooler: startup migrations take an advisory lock. Add `?sslmode=require`.
-3. An R2 bucket (for example `questival-photos`) and an R2 API token with Object Read & Write on that bucket only. The endpoint is `https://<account-id>.r2.cloudflarestorage.com`.
-4. A Cloudflare API token with the "Edit Cloudflare Workers" template plus Containers edit permission.
-5. GitHub repository secrets: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `DATABASE_URL`, `PHOTO_S3_ENDPOINT`, `PHOTO_S3_BUCKET`, `PHOTO_S3_ACCESS_KEY_ID`, `PHOTO_S3_SECRET_ACCESS_KEY`.
+1. **Secret:** run `openssl rand -hex 32` and keep the output for `EDGE_SECRET` (steps 3 and 4).
+2. **Database:** Supabase project → Connect → Session pooler URI (port 5432, not the transaction pooler: startup migrations take an advisory lock). Add `?sslmode=require&uselibpqcompat=true`.
+3. **API:** Render → New → Blueprint → this repo. `render.yaml` defines the service; fill in `EDGE_SECRET`, `DATABASE_URL`, `PHOTO_S3_ENDPOINT` (`https://<account-id>.r2.cloudflarestorage.com`), `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` (an R2 API token with Object Read & Write on the `questival-photos` bucket only). Note the service URL, e.g. `https://questival-api.onrender.com`.
+4. **Site:** GitHub repository secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `API_ORIGIN` (the Render URL) and `EDGE_SECRET`, then run **Actions → Deploy to Cloudflare**. Or from your machine: `cd cloudflare && npm install && npx wrangler secret put API_ORIGIN && npx wrangler secret put EDGE_SECRET && npx wrangler deploy`.
 
-Then run **Actions → Deploy to Cloudflare**. It runs the tests, builds the image with Docker and deploys; the site is at `https://questival.<your-subdomain>.workers.dev`. The secrets go up as Worker secrets with each deploy.
-
-To deploy from your own machine instead (needs Docker running):
-
-```bash
-cd cloudflare && npm install && npx wrangler login && npx wrangler deploy
-```
-
-and set the same five runtime values once with `npx wrangler secret put DATABASE_URL` and so on.
+Render deploys are manual (`autoDeploy: false`): Render dashboard → questival-api → Manual Deploy.
 
 ### Load test
 

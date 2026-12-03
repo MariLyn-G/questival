@@ -1,0 +1,31 @@
+# Render Blueprint for the Questival API (free plan).
+# Render → New → Blueprint → pick this repo. It asks for the values marked
+# sync: false. The site itself is served by the Cloudflare Worker in
+# cloudflare/, which forwards /api/* here.
+services:
+  - type: web
+    name: questival-api
+    runtime: docker
+    plan: free
+    region: virginia # near the Supabase database (us-east-1)
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeploy: false
+    envVars:
+      - key: SERVE_STATIC
+        value: "false"
+      - key: PG_POOL_MAX
+        value: "5"
+      - key: EDGE_SECRET # same value as the Worker's EDGE_SECRET
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: PHOTO_S3_ENDPOINT
+        sync: false
+      - key: PHOTO_S3_BUCKET
+        value: questival-photos
+      - key: PHOTO_S3_ACCESS_KEY_ID
+        sync: false
+      - key: PHOTO_S3_SECRET_ACCESS_KEY
+        sync: false

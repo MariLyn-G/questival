@@ -57,7 +57,7 @@ jobs:
       - run: npm ci
       - run: npm test
 
-  # The Worker bundles and wrangler.jsonc is valid. Skips the container build.
+  # The Worker bundles and wrangler.jsonc is valid.
   cloudflare-config:
     runs-on: ubuntu-latest
     defaults:
@@ -71,4 +71,4 @@ jobs:
           cache: npm
           cache-dependency-path: cloudflare/package-lock.json
       - run: npm ci
-      - run: npx wrangler deploy --dry-run --outdir dist --containers-rollout=none
+      - run: npx wrangler deploy --dry-run --outdir dist
