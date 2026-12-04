@@ -8,9 +8,10 @@ import { buildApp } from '../src/app.js';
 import { createDb } from '../src/store/db.js';
 import { createCache } from '../src/store/cache.js';
 import { S3PhotoStore, createPhotoStore } from '../src/store/photos.js';
+import { sessionInject } from './sessions.js';
 
 const json = async (app, method, url, payload) => {
-  const res = await app.inject({ method, url, payload });
+  const res = await sessionInject(app)({ method, url, payload });
   return { status: res.statusCode, body: res.json() };
 };
 
@@ -88,7 +89,7 @@ test('S3 photo store: put, read, replace and delete with signed requests', async
     const form = new FormData();
     form.append('photo', new Blob([bytes], { type: 'image/png' }), 'p.png');
     const req = new Request('http://x', { method: 'POST', body: form });
-    const res = await app.inject({ method: 'POST', url: `/api/users/${user.id}/quests/${quest.id}/photo`, headers: { 'content-type': req.headers.get('content-type') }, payload: Buffer.from(await req.arrayBuffer()) });
+    const res = await sessionInject(app)({ method: 'POST', url: `/api/users/${user.id}/quests/${quest.id}/photo`, headers: { 'content-type': req.headers.get('content-type') }, payload: Buffer.from(await req.arrayBuffer()) });
     return { status: res.statusCode, body: res.json() };
   };
   const img = (c) => sharp({ create: { width: 900, height: 600, channels: 3, background: c } }).png().toBuffer();
@@ -98,14 +99,14 @@ test('S3 photo store: put, read, replace and delete with signed requests', async
   assert.equal(s3.objects.size, 2, 'full and thumb stored');
   assert.ok([...s3.objects.keys()].every((k) => k.startsWith(`/quest-photos/${user.id}/`)));
 
-  const got = await app.inject({ method: 'GET', url: first.body.photo.thumb });
+  const got = await sessionInject(app)({ method: 'GET', url: first.body.photo.thumb });
   assert.equal(got.statusCode, 200);
   assert.equal((await sharp(got.rawPayload).metadata()).format, 'webp');
 
   const second = await upload(await img('#00ff00'));
   assert.equal(second.status, 200);
   assert.equal(s3.objects.size, 2, 'the first photo was deleted');
-  assert.equal((await app.inject({ method: 'GET', url: first.body.photo.full })).statusCode, 404);
+  assert.equal((await sessionInject(app)({ method: 'GET', url: first.body.photo.full })).statusCode, 404);
   assert.ok(s3.seen.every((r) => r.auth.startsWith('AWS4-HMAC-SHA256')));
 
   await app.close();

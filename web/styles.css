@@ -545,6 +545,52 @@ dialog::backdrop { background: rgb(22 17 43 / .55); }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
 
 /* ---------- responsive ---------- */
+/* ---------- weekly goal, freezes, weather ---------- */
+.pill-btn { font: inherit; font-weight: 800; font-size: 15px; color: var(--ink); cursor: pointer; }
+.pill-btn:hover { background: var(--pale-2); }
+.pill-stat.bg-cyan { background: var(--cyan); }
+.pill-stat .ico { width: 20px; height: 20px; stroke-width: 2.4; }
+.pill-stat.goal-met { background: var(--lime); }
+.drop-head-right { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.weather-pill { background: var(--white); color: var(--ink); border: 2px solid var(--ink); border-radius: 999px; padding: 5px 12px; font-weight: 700; font-size: 13px; }
+
+/* ---------- feedback ---------- */
+.qc-feedback { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; color: var(--muted); }
+.vote { display: inline-grid; place-items: center; width: 38px; height: 38px; border: 2.5px solid var(--ink); border-radius: 12px; background: var(--white); cursor: pointer; box-shadow: 0 3px 0 var(--ink); }
+.vote .ico { width: 20px; height: 20px; stroke-width: 2.2; }
+.vote[aria-pressed="true"].up { background: var(--lime); }
+.vote[aria-pressed="true"].down { background: var(--blush); }
+.reason-row { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; }
+.reason { font: inherit; font-size: 13px; font-weight: 700; border: 2px solid var(--ink); border-radius: 999px; padding: 5px 11px; background: var(--white); cursor: pointer; }
+.reason[aria-pressed="true"] { background: var(--ink); color: var(--white); }
+
+/* ---------- groups ---------- */
+.group-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.group-item { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; background: var(--bg); border-radius: 16px; padding: 12px 14px; }
+.group-item .g-title { flex: 1 1 220px; min-width: 0; font-weight: 700; display: flex; flex-direction: column; gap: 4px; }
+.group-item .g-sub { font-weight: 500; font-size: 14px; color: var(--muted); }
+.g-members { display: flex; flex-wrap: wrap; gap: 6px; }
+.g-member { font-size: 13px; font-weight: 700; border: 2px solid var(--ink); border-radius: 999px; padding: 3px 10px; background: var(--white); }
+.g-member.done { background: var(--lime); }
+.g-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.qc-group-btn { align-self: flex-start; }
+
+/* ---------- settings & dialogs ---------- */
+.set-group { display: flex; flex-direction: column; gap: 10px; padding-top: 6px; border-top: 2px dashed var(--pale); }
+.set-group h3 { font-size: 20px; }
+.goal-pick { display: flex; gap: 6px; flex-wrap: wrap; }
+.goal-pick button { font: inherit; font-weight: 800; width: 44px; height: 44px; border: 2.5px solid var(--ink); border-radius: 12px; background: var(--white); cursor: pointer; box-shadow: 0 3px 0 var(--ink); }
+.goal-pick button[aria-pressed="true"] { background: var(--lime); }
+.dialog-body label.check { flex-direction: row; align-items: center; gap: 10px; font-weight: 600; }
+.dialog-body label.check input { width: 22px; height: 22px; accent-color: var(--violet); padding: 0; }
+.dialog-body label.inline-select { flex-direction: row; align-items: center; gap: 8px; font-weight: 600; }
+.dialog-body select { font: inherit; font-weight: 600; padding: 8px 10px; border: 2.5px solid var(--ink); border-radius: 12px; background: var(--bg); color: var(--ink); }
+.dialog-note.small { font-size: 13px; }
+.dialog-actions.start { justify-content: flex-start; }
+.inline-link { align-self: flex-start; padding: 0; color: var(--violet-dark); text-decoration: underline; }
+.share-preview { width: 100%; border: 3px solid var(--ink); border-radius: 18px; display: block; background: var(--bg); }
+#share .btn .ico, #invite .btn .ico { width: 20px; height: 20px; }
+
 @media (max-width: 900px) {
   .site-nav { display: none; }
   .quiz-aside { position: static; }

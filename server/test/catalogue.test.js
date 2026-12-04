@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { buildApp } from '../src/app.js';
 import { createDb } from '../src/store/db.js';
 import { createCache } from '../src/store/cache.js';
+import { sessionInject } from './sessions.js';
 import { QUESTS } from '../src/data/quests.js';
 import { dailyCapacity, normalisePreferences } from '../src/engine/recommend.js';
 
@@ -45,17 +46,17 @@ test('the capacity estimate matches what a Legend user actually gets', async () 
   const app = await buildApp({ logger: false, rateLimitMax: 0, serveStatic: false, now: () => clock, db: createDb(null), cache: createCache(null) });
   try {
     const prefs = { minutes: 15, budget: 0, setting: 'outdoor', social: 'solo' }; // the thinnest profile
-    const preview = (await app.inject({ method: 'POST', url: '/api/recommendations', payload: { preferences: prefs, count: 1 } })).json();
+    const preview = (await sessionInject(app)({ method: 'POST', url: '/api/recommendations', payload: { preferences: prefs, count: 1 } })).json();
     const estimate = preview.capacity.perDay;
     assert.ok(estimate < 5, 'thin enough that Legend gets a warning');
 
-    const user = (await app.inject({ method: 'POST', url: '/api/subscriptions', payload: { name: 'x', plan: 'legend', preferences: prefs } })).json();
+    const user = (await sessionInject(app)({ method: 'POST', url: '/api/subscriptions', payload: { name: 'x', plan: 'legend', preferences: prefs } })).json();
     let total = 0;
     for (let d = 0; d < 60; d++) {
-      const t = (await app.inject({ method: 'GET', url: `/api/users/${user.id}/quests/today` })).json();
+      const t = (await sessionInject(app)({ method: 'GET', url: `/api/users/${user.id}/quests/today` })).json();
       if (d === 0) assert.equal(t.capacity.perDay, estimate);
       if (d >= 30) total += t.quests.length;
-      for (const q of t.quests) await app.inject({ method: 'POST', url: `/api/users/${user.id}/quests/${q.id}/complete` });
+      for (const q of t.quests) await sessionInject(app)({ method: 'POST', url: `/api/users/${user.id}/quests/${q.id}/complete` });
       clock = new Date(clock.getTime() + 86_400_000);
     }
     const actual = total / 30;

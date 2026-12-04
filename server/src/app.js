@@ -12,6 +12,8 @@ import { createService } from './service.js';
 import { createDb } from './store/db.js';
 import { createCache } from './store/cache.js';
 import { createPhotoStore } from './store/photos.js';
+import { createMailer, createPusher } from './notify.js';
+import { createWeather } from './weather.js';
 
 const WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../web');
 
@@ -52,6 +54,13 @@ export async function buildApp({
   edgeSecret = process.env.EDGE_SECRET || null,
   now, // clock override for tests
   photos = createPhotoStore(),
+  mailer = createMailer(),
+  pusher = createPusher(),
+  weather, // (lat, lon, day) -> weather; defaults to Open-Meteo
+  // Where the site lives; sign-in and invite links point here.
+  appUrl = process.env.APP_URL || `http://localhost:${process.env.PORT ?? 3000}`,
+  cronSecret = process.env.CRON_SECRET || null,
+  secureCookies = process.env.NODE_ENV === 'production',
 } = {}) {
   const app = Fastify({
     logger,
@@ -60,7 +69,12 @@ export async function buildApp({
   });
 
   await db.init();
-  const service = createService({ db, cache, photos, ...(now ? { now } : {}) });
+  if (cronSecret && cronSecret.length < 32) throw new Error('CRON_SECRET must be at least 32 characters');
+  const service = createService({
+    db, cache, photos, mailer, pusher, appUrl, log: app.log,
+    weather: weather === undefined ? createWeather({ cache }) : weather,
+    ...(now ? { now } : {}),
+  });
 
   await app.register(helmet, {
     contentSecurityPolicy: {
@@ -101,7 +115,7 @@ export async function buildApp({
     }
   });
 
-  await app.register(api, { prefix: '/api', service });
+  await app.register(api, { prefix: '/api', service, secureCookies, cronSecret });
 
   if (serveStatic && fs.existsSync(WEB_DIR)) {
     await app.register(fastifyStatic, { root: WEB_DIR, maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0 });

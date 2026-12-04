@@ -19,6 +19,21 @@ services:
         value: "5"
       - key: EDGE_SECRET # same value as the Worker's EDGE_SECRET
         sync: false
+      - key: CRON_SECRET # same value as the Worker's CRON_SECRET (reminders)
+        sync: false
+      - key: APP_URL # the site's address, used in sign-in and invite links
+        sync: false
+      # Optional: email (sign-in links, reminders) and push reminders.
+      - key: RESEND_API_KEY
+        sync: false
+      - key: MAIL_FROM
+        sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
       - key: DATABASE_URL
         sync: false
       - key: PHOTO_S3_ENDPOINT

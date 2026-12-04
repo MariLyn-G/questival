@@ -35,6 +35,12 @@
       <symbol id="i-coin" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M14.5 9.5c-.5-1-1.5-1.5-2.5-1.5-1.4 0-2.5.8-2.5 2s1.1 1.6 2.5 2 2.5.8 2.5 2-1.1 2-2.5 2c-1 0-2-.5-2.5-1.5" /></symbol>
       <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20c.5-3.5 3.2-5.5 6.5-5.5s6 2 6.5 5.5M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.8c2 .7 3.2 2.5 3.5 5.2" /></symbol>
       <symbol id="i-lock" viewBox="0 0 24 24"><path d="M5 11h14v10H5zM8 11V8a4 4 0 0 1 8 0v3" /></symbol>
+      <symbol id="i-snow" viewBox="0 0 24 24"><path d="M12 2v20M4.2 6.5l15.6 9M4.2 17.5l15.6-9M9 3.5l3 2.5 3-2.5M9 20.5l3-2.5 3 2.5" /></symbol>
+      <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="5" /><circle cx="12" cy="12" r="1" /></symbol>
+      <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6" /></symbol>
+      <symbol id="i-up" viewBox="0 0 24 24"><path d="M7 11v9H4v-9zM7 11l4-8c1.7 0 2.7 1.2 2.4 2.8L13 9h5.5a2 2 0 0 1 2 2.4l-1.4 7A2 2 0 0 1 17.1 20H7" /></symbol>
+      <symbol id="i-down" viewBox="0 0 24 24"><path d="M17 13V4h3v9zM17 13l-4 8c-1.7 0-2.7-1.2-2.4-2.8L11 15H5.5a2 2 0 0 1-2-2.4l1.4-7A2 2 0 0 1 6.9 4H17" /></symbol>
+      <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" /></symbol>
       <symbol id="i-flame" viewBox="0 0 24 24"><path d="M12 2c1 4 6 6 6 11a6 6 0 0 1-12 0c0-3 2-5 3-7 .7 2 1.7 3 3 3-.7-3-1-5 0-7z" /></symbol>
       <!-- category icons -->
       <symbol id="c-adventure" viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7z" /></symbol>
@@ -63,6 +69,7 @@
         <a href="#pricing">Pricing</a>
       </nav>
       <div class="header-actions">
+        <button type="button" class="link-btn" id="nav-signin">Sign in</button>
         <button type="button" class="link-btn" id="nav-login" hidden>My quests</button>
         <button type="button" class="btn btn-ink btn3d" data-go="quiz">Get my quest</button>
       </div>
@@ -371,6 +378,7 @@
         <a href="#log" class="side-link"><svg class="ico" aria-hidden="true"><use href="#i-list" /></svg>Quest log</a>
         <a href="#badges" class="side-link"><svg class="ico" aria-hidden="true"><use href="#i-trophy" /></svg>Badges</a>
         <button type="button" class="side-link" id="side-profile"><svg class="ico" aria-hidden="true"><use href="#i-user" /></svg>Profile</button>
+        <button type="button" class="side-link" id="side-settings"><svg class="ico" aria-hidden="true"><use href="#i-gear" /></svg>Settings</button>
         <button type="button" class="side-link" id="side-signout"><svg class="ico" aria-hidden="true"><use href="#i-ticket" /></svg>Sign out</button>
       </div>
       <div class="side-promo" id="side-promo">
@@ -390,6 +398,8 @@
         </div>
         <div class="dash-pills">
           <span class="pill-stat"><svg class="ico flame" aria-hidden="true"><use href="#i-flame" /></svg><span id="dash-streak">0-day streak</span></span>
+          <button type="button" class="pill-stat pill-btn" id="dash-week" title="Weekly goal: hit it to bank a streak freeze"><svg class="ico" aria-hidden="true"><use href="#i-target" /></svg><span id="dash-week-text">0/3 this week</span></button>
+          <span class="pill-stat bg-cyan" id="dash-freezes" hidden title="Each freeze saves your streak for one missed day"><svg class="ico" aria-hidden="true"><use href="#i-snow" /></svg><span id="dash-freezes-text">1 freeze</span></span>
           <span class="pill-stat bg-lime" id="dash-xp">0 XP</span>
         </div>
       </div>
@@ -398,7 +408,10 @@
         <section aria-label="Today's quest" class="drop-panel">
           <div class="drop-head">
             <span class="drop-title">Today's drop</span>
-            <span class="status-pill" id="drop-status">NEW</span>
+            <span class="drop-head-right">
+              <span class="weather-pill" id="drop-weather" hidden></span>
+              <span class="status-pill" id="drop-status">NEW</span>
+            </span>
           </div>
           <div class="drop-stage" id="drop-stage"></div>
         </section>
@@ -446,6 +459,11 @@
         </section>
       </div>
 
+      <section id="groups" aria-label="Group quests" class="panel" hidden>
+        <div class="panel-head"><h2>Group quests</h2><span class="panel-note" id="groups-note"></span></div>
+        <ul class="group-list" id="group-list"></ul>
+      </section>
+
       <section id="log" aria-label="Quest log" class="panel">
         <div class="panel-head"><h2>Quest log</h2><span class="panel-note" id="log-note"></span></div>
         <ol class="log-list" id="log-list"></ol>
@@ -457,6 +475,7 @@
       <a href="#log" class="tab"><svg class="ico" aria-hidden="true"><use href="#i-list" /></svg>Log</a>
       <a href="#badges" class="tab"><svg class="ico" aria-hidden="true"><use href="#i-trophy" /></svg>Badges</a>
       <button type="button" class="tab" id="tab-profile"><svg class="ico" aria-hidden="true"><use href="#i-user" /></svg>Profile</button>
+      <button type="button" class="tab" id="tab-settings"><svg class="ico" aria-hidden="true"><use href="#i-gear" /></svg>Settings</button>
     </nav>
   </div>
 
@@ -464,13 +483,14 @@
   <dialog id="signup" aria-labelledby="signup-title">
     <form id="signup-form" class="dialog-body">
       <h2 id="signup-title">Save your quester card</h2>
-      <p class="dialog-note">Pick a pass and tell us what to call you. This is a demo, so no card is needed and nothing is charged.</p>
+      <p class="dialog-note">Pick a pass and tell us what to call you. Your email is how you sign in later: we send a one-time link, no password. This is a demo, so no card is needed and nothing is charged.</p>
       <fieldset class="plan-pick" id="signup-plans">
         <legend class="sr-only">Plan</legend>
       </fieldset>
       <label for="signup-name">Name<input name="name" id="signup-name" required maxlength="80" autocomplete="given-name" /></label>
-      <label for="signup-email">Email <span class="optional">optional</span><input name="email" id="signup-email" type="email" maxlength="200" autocomplete="email" /></label>
+      <label for="signup-email">Email<input name="email" id="signup-email" type="email" required maxlength="200" autocomplete="email" /></label>
       <p class="error" id="signup-error" role="alert"></p>
+      <button type="button" class="link-btn inline-link" id="signup-to-signin" hidden>Send me a sign-in link instead</button>
       <div class="dialog-actions">
         <button type="button" class="btn btn-white btn-md btn3d" id="signup-cancel">Back</button>
         <button type="submit" class="btn btn-lime btn-md btn3d" id="signup-submit">Reveal my quests</button>
@@ -484,6 +504,87 @@
       <div class="plan-pick" id="plans-dialog-list"></div>
       <div class="dialog-actions">
         <button type="button" class="btn btn-white btn-md btn3d" id="plans-dialog-close">Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="signin" aria-labelledby="signin-title">
+    <form id="signin-form" class="dialog-body">
+      <h2 id="signin-title">Sign in</h2>
+      <div id="signin-ask">
+        <p class="dialog-note">Enter the email you signed up with and we'll send you a link that signs you in. No password needed.</p>
+        <label for="signin-email">Email<input name="email" id="signin-email" type="email" required maxlength="200" autocomplete="email" /></label>
+      </div>
+      <p class="dialog-note" id="signin-sent" hidden>If that email has a Questival pass, a sign-in link is on its way. It works once and expires in 20 minutes. You can close this window.</p>
+      <p class="error" id="signin-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-white btn-md btn3d" id="signin-cancel">Close</button>
+        <button type="submit" class="btn btn-lime btn-md btn3d" id="signin-submit">Email me a link</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="settings" aria-labelledby="settings-title">
+    <div class="dialog-body">
+      <h2 id="settings-title">Settings</h2>
+      <section class="set-group" aria-labelledby="set-goal-h">
+        <h3 id="set-goal-h">Weekly goal</h3>
+        <p class="dialog-note">Quest on this many days in a week (Monday to Sunday) to bank a streak freeze. A freeze saves your streak when you miss a day. You can hold two.</p>
+        <div class="goal-pick" id="set-goal" role="group" aria-label="Days per week"></div>
+      </section>
+      <section class="set-group" aria-labelledby="set-nudge-h">
+        <h3 id="set-nudge-h">Daily reminder</h3>
+        <label class="check"><input type="checkbox" id="set-nudge-email" /> <span>Email me today's quest</span></label>
+        <label class="check" id="set-nudge-push-row"><input type="checkbox" id="set-nudge-push" /> <span>Notify this device</span></label>
+        <label class="inline-select" for="set-nudge-hour">Around <select id="set-nudge-hour"></select> my time</label>
+        <p class="dialog-note small" id="set-nudge-note"></p>
+      </section>
+      <section class="set-group" aria-labelledby="set-wx-h">
+        <h3 id="set-wx-h">Local weather</h3>
+        <p class="dialog-note" id="set-wx-note">Share a rough location (about 10 km) and rainy days get indoor quests. Your exact position is never sent.</p>
+        <div class="dialog-actions start"><button type="button" class="btn btn-white btn-sm btn3d" id="set-wx">Use my location</button></div>
+      </section>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-lime btn-md btn3d" id="settings-close">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="invite" aria-labelledby="invite-title">
+    <div class="dialog-body">
+      <h2 id="invite-title">Quest together</h2>
+      <p class="dialog-note" id="invite-note"></p>
+      <label for="invite-link">Invite link<input id="invite-link" readonly /></label>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-white btn-md btn3d" id="invite-close">Close</button>
+        <button type="button" class="btn btn-lime btn-md btn3d" id="invite-share"><svg class="ico" aria-hidden="true"><use href="#i-share" /></svg>Share link</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="join" aria-labelledby="join-title">
+    <div class="dialog-body">
+      <span class="eyebrow" id="join-kicker">GROUP QUEST</span>
+      <h2 id="join-title">You're invited</h2>
+      <p class="dialog-note" id="join-desc"></p>
+      <div class="chips" id="join-chips"></div>
+      <p class="dialog-note" id="join-who"></p>
+      <p class="error" id="join-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-white btn-md btn3d" id="join-cancel">Not now</button>
+        <button type="button" class="btn btn-lime btn-md btn3d" id="join-go">Join the quest</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="share" aria-labelledby="share-title">
+    <div class="dialog-body">
+      <h2 id="share-title">Your quest card</h2>
+      <img class="share-preview" id="share-img" alt="Quest card preview" />
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-white btn-md btn3d" id="share-close">Close</button>
+        <a class="btn btn-white btn-md btn3d" id="share-download" download="questival-card.png">Download</a>
+        <button type="button" class="btn btn-lime btn-md btn3d" id="share-go"><svg class="ico" aria-hidden="true"><use href="#i-share" /></svg>Share</button>
       </div>
     </div>
   </dialog>

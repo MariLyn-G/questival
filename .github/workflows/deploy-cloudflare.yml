@@ -28,20 +28,23 @@ jobs:
         working-directory: cloudflare
         run: npm ci
 
-      # The Worker's two settings go up as Worker secrets with the deploy, so
-      # they are only stored in GitHub and Cloudflare. JSON keeps values literal.
+      # The Worker's settings go up as Worker secrets with the deploy, so they
+      # are only stored in GitHub and Cloudflare. JSON keeps values literal.
+      # CRON_SECRET is optional: without it the hourly reminders are skipped.
       - name: Write secrets file
         working-directory: cloudflare
         env:
           API_ORIGIN: ${{ secrets.API_ORIGIN }}
           EDGE_SECRET: ${{ secrets.EDGE_SECRET }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
           umask 077
           node -e '
             const keys = ["API_ORIGIN", "EDGE_SECRET"];
             const missing = keys.filter((k) => !process.env[k]);
             if (missing.length) { console.error("Missing GitHub secrets: " + missing.join(", ")); process.exit(1); }
-            require("fs").writeFileSync(process.env.RUNNER_TEMP + "/secrets.json", JSON.stringify(Object.fromEntries(keys.map((k) => [k, process.env[k]]))));
+            const all = [...keys, ...(process.env.CRON_SECRET ? ["CRON_SECRET"] : [])];
+            require("fs").writeFileSync(process.env.RUNNER_TEMP + "/secrets.json", JSON.stringify(Object.fromEntries(all.map((k) => [k, process.env[k]]))));
           '
 
       - name: Deploy the Worker and static site

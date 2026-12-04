@@ -5,6 +5,7 @@ A subscription that sends you **side quests**: small real-life adventures picked
 - Take the quiz to get a free preview of quests picked for you, no account needed.
 - Subscribe (Wanderer / Explorer / Legend) to get 1, 3 or 5 personalised quests every day.
 - Complete quests to earn XP, build streaks and level up. Paid plans can reroll quests they don't like.
+- Sign in with a one-time email link. Rate quests 👍/👎, set a weekly goal to bank streak freezes, get a daily reminder by email or push, invite friends to group quests (Legend), and share a quest card.
 
 ## Architecture
 
@@ -63,6 +64,8 @@ npm run dev         # http://localhost:3000  (in-memory storage, one worker)
 npm test
 ```
 
+Without `RESEND_API_KEY`, sign-in and reminder emails are printed to the server console in development, so you can open the sign-in link from there.
+
 CI (`.github/workflows/test.yml`) runs the suite twice: in memory, and against Postgres and Redis. To do the second locally, set `DATABASE_URL` and `REDIS_URL` before `npm test`.
 
 ### Production-like stack
@@ -88,10 +91,13 @@ browser ──> Cloudflare Worker ──static──> web/   (headers from web/_
 
 One-time setup:
 
-1. **Secret:** run `openssl rand -hex 32` and keep the output for `EDGE_SECRET` (steps 3 and 4).
+1. **Secrets:** run `openssl rand -hex 32` twice and keep the outputs for `EDGE_SECRET` and `CRON_SECRET` (steps 3 and 4).
 2. **Database:** Supabase project → Connect → Session pooler URI (port 5432, not the transaction pooler: startup migrations take an advisory lock). Add `?sslmode=require&uselibpqcompat=true`.
-3. **API:** Render → New → Blueprint → this repo. `render.yaml` defines the service; fill in `EDGE_SECRET`, `DATABASE_URL`, `PHOTO_S3_ENDPOINT` (`https://<account-id>.r2.cloudflarestorage.com`), `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` (an R2 API token with Object Read & Write on the `questival-photos` bucket only). Note the service URL, e.g. `https://questival-api.onrender.com`.
-4. **Site:** GitHub repository secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `API_ORIGIN` (the Render URL) and `EDGE_SECRET`, then run **Actions → Deploy to Cloudflare**. Or from your machine: `cd cloudflare && npm install && npx wrangler secret put API_ORIGIN && npx wrangler secret put EDGE_SECRET && npx wrangler deploy`.
+3. **API:** Render → New → Blueprint → this repo. `render.yaml` defines the service; fill in `EDGE_SECRET`, `CRON_SECRET`, `APP_URL` (the site's address, used in sign-in and invite links), `DATABASE_URL`, `PHOTO_S3_ENDPOINT` (`https://<account-id>.r2.cloudflarestorage.com`), `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` (an R2 API token with Object Read & Write on the `questival-photos` bucket only). Note the service URL, e.g. `https://questival-api.onrender.com`.
+   For email (sign-in links and reminders) add `RESEND_API_KEY` and `MAIL_FROM` (a sender on a domain verified in Resend; the free plan sends 100 a day). For push reminders run `npx web-push generate-vapid-keys` and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` (`mailto:you@…`). Both are optional: without them the matching options are hidden or noted in Settings.
+4. **Site:** GitHub repository secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `API_ORIGIN` (the Render URL), `EDGE_SECRET` and `CRON_SECRET`, then run **Actions → Deploy to Cloudflare**. Or from your machine: `cd cloudflare && npm install && npx wrangler secret put API_ORIGIN && npx wrangler secret put EDGE_SECRET && npx wrangler deploy`.
+
+The Worker has an hourly cron trigger (`wrangler.jsonc`). It wakes the API and calls `POST /api/cron/nudge` with `CRON_SECRET`, which sends each opted-in user one reminder a day, in the first hours after the time they picked. The Worker refuses `/api/cron/*` from browsers.
 
 Render deploys are manual (`autoDeploy: false`): Render dashboard → questival-api → Manual Deploy.
 
@@ -115,8 +121,20 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | GET | `/api/plans` | Subscription plans |
 | GET | `/api/quests` | Full quest catalogue |
 | POST | `/api/recommendations` | Anonymous preview `{ preferences, count }` |
-| POST | `/api/subscriptions` | Subscribe `{ name, email?, plan?, preferences, timeZone? }` (IANA name, default UTC) |
-| GET | `/api/users/:id` | Profile, XP, streak |
+| POST | `/api/subscriptions` | Subscribe `{ name, email?, plan?, preferences, timeZone? }` (IANA name, default UTC). Starts a session |
+| POST | `/api/auth/link` | Email a one-time sign-in link `{ email }`. Same answer whether or not the email exists |
+| POST | `/api/auth/verify` | Exchange the link's token for a session `{ token }` |
+| GET | `/api/auth/me` | The signed-in user, or 204 |
+| POST | `/api/auth/logout` | End the session |
+| GET | `/api/users/:id` | Profile, XP, streak, freezes, this week's progress |
+| PUT | `/api/users/:id/settings` | `{ weeklyGoal?, nudge?: { email, push, hour }, location?: { lat, lon } \| null }` |
+| PUT | `/api/users/:id/quests/:questId/feedback` | `{ vote: 1 \| -1 \| 0, reasons? }` |
+| POST | `/api/users/:id/quests/:questId/group` | Start a group quest (Legend), returns the invite link |
+| GET | `/api/users/:id/groups` | Group quests you're in |
+| GET | `/api/groups/:code` | Invite preview; members see who's in |
+| POST | `/api/groups/:code/join`, `/api/groups/:code/complete` | Join, complete (`{ note? }`) |
+| POST, DELETE | `/api/users/:id/push` | Save or remove a web push subscription |
+| POST | `/api/cron/nudge` | Send due reminders. Needs `x-cron-secret` |
 | PUT | `/api/users/:id/preferences` | Update preferences (re-picks today's quests) |
 | PUT | `/api/users/:id/plan` | Change plan |
 | PUT | `/api/users/:id/timezone` | Change time zone `{ timeZone }`, once every 7 days |
@@ -128,6 +146,8 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | GET | `/api/users/:id/history` | Completed quests |
 | GET | `/healthz`, `/readyz` | Liveness and readiness (checks DB and Redis) |
 
+Every `/api/users/:id/...` route needs the session of that user: 401 without one, 403 for someone else's id.
+
 **Preferences**: `interests[]` (adventure, creative, food, kindness, learning, outdoors, social, urban, wellness), `traits[]` (introvert, extrovert, curious, creative, active, calm, adventurous, caring, foodie, nature), `energy` 1–3, `boldness` 1–3, `budget` 0–2, `minutes`, `social` (solo / group / either), `setting` (indoor / outdoor / either).
 
 ## How recommendations work
@@ -138,8 +158,10 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 2. **Scoring**: interest match (+3). Trait boosts on categories and tags (for example, `foodie` boosts food and cooking). Distance from the preferred energy level, where overshooting costs more than undershooting. Boldness rewards a match or one notch of stretch. Small bonuses for social and setting fit, and for making good use of the available time.
 3. **Variety**: a small seeded random jitter, so picks change day to day but stay the same within a day.
 4. **Diversity**: at most one quest per category until the list is full.
-5. **Templates**: 24 of the 99 base quests are templates with a variable, for example "Cook a dish from {country}" with 15 countries. Together they make 267 quests (`server/src/data/quests.js`). Variants count as different quests, but a list holds at most one variant of a template, the same template doesn't come back within 3 days, and a reroll skips the siblings of what it replaces.
-6. **Repeats**: quests the user has never done come first. Once those run out, quests done 60+ days ago come back, then 21+, then 7+. A quest never repeats within 7 days.
+5. **Templates**: 24 of the 99 base quests are templates with a variable, for example "Cook a dish from {country}" with 15 countries. With 8 seasonal quests they make 275 (`server/src/data/quests.js`). Variants count as different quests, but a list holds at most one variant of a template, the same template doesn't come back within 3 days, and a reroll skips the siblings of what it replaces.
+6. **Feedback**: a 👎 quest never comes back. Its reasons steer the rest: "Too pricey" lowers quests at that budget or above, "Takes too long" and "Too far out of my comfort zone" do the same for time and boldness, "Not my vibe" lowers the category. 👍 raises the template and category.
+7. **Weather and season**: with a rough location (rounded to 0.1°, about 10 km), today's forecast from [Open-Meteo](https://open-meteo.com) (free, no key) pushes outdoor quests down on wet or cold days and up on nice ones. Seasons are meteorological and flip south of the equator. Eight seasonal quests only appear in their season; Legend sees them a week early.
+8. **Repeats**: quests the user has never done come first. Once those run out, quests done 60+ days ago come back, then 21+, then 7+. A quest never repeats within 7 days.
 
 ## Capacity and plan warnings
 
@@ -156,20 +178,32 @@ A photo can be added when a quest is completed, or later the same day. `server/s
 - Photos are stored as `PHOTO_DIR/<userId>/<photoId>-full.webp`. Ids are UUIDs and are checked again before any path is built.
 - Storage is local disk by default (`PHOTO_DIR`, default `server/data/photos`; a Docker volume in compose). Set `PHOTO_S3_BUCKET`, `PHOTO_S3_ENDPOINT`, `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` to use S3-compatible storage (Cloudflare R2, AWS S3, MinIO) instead. Needed for more than one host, or any host whose disk is wiped on restart.
 - iPhones: the file picker doesn't ask for HEIC, so iOS Safari converts photos to JPEG before upload. The prebuilt sharp can't decode HEIC itself.
-- Access works like the rest of the API: knowing the user id is enough. That's the same gap as everywhere else until real sign-in exists.
+- Only the signed-in owner can fetch a photo.
 
 ## Days, limits and streaks
 
 - A user's day is their local calendar date (`users.time_zone`), so quests drop and streaks roll over at their midnight. The time zone can change once every 7 days, otherwise switching between UTC+14 and UTC-12 would give two days of quests at once.
 - The plan's daily quest limit is enforced when a quest is completed, in the same transaction that locks the user row.
 - Explorer and Legend have streak protection: one missed day per 7 days doesn't break the streak. The API returns the current streak, which is 0 once a day is missed without cover.
+- Everyone sets a weekly goal (1–7 days, default 3; weeks run Monday to Sunday). Reaching it banks a streak freeze, once a week, up to 2. A freeze covers one missed day, after the plan's weekly cover.
+
+## Sign-in
+
+Signing up starts a session. Later, `POST /api/auth/link` emails a link to `APP_URL/?login=<token>`; the page posts the token to `/api/auth/verify`. Tokens are 256-bit random, single use, expire after 20 minutes, and only their SHA-256 hash is stored. Sessions last 60 days in an `HttpOnly`, `SameSite=Lax` cookie scoped to `/api` (`Secure` in production); the database again stores only the hash. Link requests are limited per IP and to 5 an hour per email.
+
+Accounts made before sign-in existed were identified by an id in the browser. Those with an email sign in with a link; those without one can't be recovered.
+
+## Group quests and share cards
+
+A Legend user can turn any non-solo quest on today's list into a group quest and share its invite link. Anyone with the link can join, free plans included, for two days after the quest's day, up to 8 people. Members see who else is in and who has finished, and get +10 XP for completing it while the group has at least two people. A friend's group completion doesn't use their own daily quest.
+
+The share card is drawn on a canvas in the browser (quest, photo, XP, streak, level) and shared with the Web Share API or downloaded. Nothing is uploaded or made public.
 
 Each card explains why it was picked, for example "You're into food" or "Fits your curious side".
 
 ## Roadmap / known gaps
 
-- **Auth**: the user ID (UUID v4) works as a bearer token for this MVP. Add real sign-in (magic link or OAuth) and session tokens before launch.
+- **Account**: changing email and deleting an account aren't built yet.
 - **Payments**: changing plan is free in demo mode. Wire up Stripe Checkout and a webhook in `service.changePlan`.
-- **Delivery**: a daily email or push job (queue + worker) that sends each subscriber's quests in the morning.
-- **Catalogue**: move quests to Postgres with an admin UI, and add seasonal or location-aware quests.
-- **Learning**: feed completions and skips back into per-user tag weights.
+- **Reminders**: one hourly pass over all opted-in users; batch it or move it to a queue past a few thousand. Emails need a one-click unsubscribe link (today: Settings).
+- **Catalogue**: move quests to Postgres with an admin UI.

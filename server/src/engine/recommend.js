@@ -157,7 +157,7 @@ function repeatTier(lastDay, today) {
  * @param {object} prefs   normalised preferences
  * @param {object} opts    { seed, count, exclude:Set<string>, lastDone:Map<questId, day>, today }
  */
-export function recommend(prefs, { seed = 'anon', count = 3, exclude = new Set(), lastDone = new Map(), today = null } = {}) {
+export function recommend(prefs, { seed = 'anon', count = 3, exclude = new Set(), lastDone = new Map(), today = null, taste = null, weather = null, season = null } = {}) {
   const rand = mulberry32(hashString(seed));
   // Excluding a quest (today's list, a reroll) also excludes its siblings.
   const excludedTemplates = new Set([...exclude].map(templateOf));
@@ -169,6 +169,11 @@ export function recommend(prefs, { seed = 'anon', count = 3, exclude = new Set()
   const scored = [];
   for (const quest of QUESTS) {
     if (exclude.has(quest.id) || excludedTemplates.has(quest.template)) continue;
+    // Seasonal quests only show in their season (Legend: a week early).
+    const seasonal = seasonalReason(quest, season);
+    if (seasonal === false) continue;
+    // A quest the user voted down never comes back.
+    if (taste?.quests.get(quest.id) === -1) continue;
     const tLast = templateLast.get(quest.template);
     if (tLast && today && dayDiff(tLast, today) < TEMPLATE_GAP_DAYS) continue;
     const last = lastDone.get(quest.id);
@@ -176,9 +181,11 @@ export function recommend(prefs, { seed = 'anon', count = 3, exclude = new Set()
     if (tier == null) continue;
     const s = scoreQuest(quest, prefs);
     if (!s) continue;
-    const reasons = tier ? [...s.reasons, `Done ${dayDiff(last, today)} days ago. Try it somewhere new`] : s.reasons;
+    const ctx = contextScore(quest, { taste, weather, season });
+    const extra = [...(seasonal ? [seasonal] : []), ...ctx.reasons];
+    const reasons = [...extra, ...s.reasons, ...(tier ? [`Done ${dayDiff(last, today)} days ago. Try it somewhere new`] : [])].slice(0, 3);
     // Jitter gives variety day to day without overriding real preferences.
-    scored.push({ quest, tier, score: s.score + rand() * 1.5, reasons });
+    scored.push({ quest, tier, score: s.score + ctx.score + (seasonal ? 1.5 : 0) + rand() * 1.5, reasons });
   }
   scored.sort((a, b) => a.tier - b.tier || b.score - a.score);
 
@@ -222,7 +229,8 @@ export function dayDiff(a, b) {
 export function dailyCapacity(prefs) {
   const variants = new Map();
   for (const quest of QUESTS) {
-    if (scoreQuest(quest, prefs)) variants.set(quest.template, (variants.get(quest.template) ?? 0) + 1);
+    // Seasonal quests are a bonus a few months a year, not steady supply.
+    if (!quest.seasons && scoreQuest(quest, prefs)) variants.set(quest.template, (variants.get(quest.template) ?? 0) + 1);
   }
   const minGap = REPEAT_TIERS.at(-1);
   let perDay = 0;
@@ -274,30 +282,185 @@ export function nextDayStart(date = new Date(), tz = 'UTC') {
 // ---------- streaks ----------
 // Paid plans with streak protection get one missed day forgiven per 7 days.
 export const FREEZE_EVERY_DAYS = 7;
+// Anyone can bank streak freezes by meeting their weekly goal; each one
+// covers one missed day. Banked freezes are capped so they stay special.
+export const FREEZE_BANK_MAX = 2;
+export const DEFAULT_WEEKLY_GOAL = 3;
 
 function freezeAvailable(user, day) {
   return !user.streakFreezeDay || dayDiff(user.streakFreezeDay, day) >= FREEZE_EVERY_DAYS;
 }
 
-/** Streak after completing a quest on `day`. Returns { streak, freezeDay }. */
+/**
+ * How the missed days between the last completion and `day` would be covered:
+ * the plan's weekly forgiveness first, then banked freezes. Returns null if
+ * they can't all be covered.
+ */
+function coverGap(user, day, protection) {
+  const missed = dayDiff(user.lastCompletedDay, day) - 1;
+  if (missed <= 0) return { usedPlan: false, usedFreezes: 0 };
+  const usedPlan = protection && freezeAvailable(user, day);
+  const fromBank = missed - (usedPlan ? 1 : 0);
+  if (fromBank > (user.streakFreezes ?? 0)) return null;
+  return { usedPlan, usedFreezes: fromBank };
+}
+
+/** Streak after completing a quest on `day`. Returns { streak, freezeDay, freezes, usedFreezes }. */
 export function nextStreak(user, day, protection = false) {
-  const keep = { streak: user.streak, freezeDay: user.streakFreezeDay ?? null };
+  const keep = { streak: user.streak, freezeDay: user.streakFreezeDay ?? null, freezes: user.streakFreezes ?? 0, usedFreezes: 0 };
   if (!user.lastCompletedDay) return { ...keep, streak: 1 };
   const d = dayDiff(user.lastCompletedDay, day);
   if (d <= 0) return { ...keep, streak: Math.max(1, user.streak) };
   if (d === 1) return { ...keep, streak: user.streak + 1 };
-  if (d === 2 && protection && freezeAvailable(user, day)) {
-    const missed = new Date(Date.parse(day) - 86_400_000).toISOString().slice(0, 10);
-    return { streak: user.streak + 1, freezeDay: missed };
-  }
-  return { ...keep, streak: 1 };
+  const cover = coverGap(user, day, protection);
+  if (!cover) return { ...keep, streak: 1 };
+  const freezeDay = cover.usedPlan ? addDays(day, -1) : keep.freezeDay;
+  return { streak: user.streak + 1, freezeDay, freezes: keep.freezes - cover.usedFreezes, usedFreezes: cover.usedFreezes };
 }
 
-/** The streak to show today: 0 once a day has been missed without cover. */
+/** The streak to show today: 0 once a missed day can't be covered. */
 export function currentStreak(user, today, protection = false) {
   if (!user.lastCompletedDay) return 0;
   const d = dayDiff(user.lastCompletedDay, today);
   if (d <= 1) return user.streak;
-  if (d === 2 && protection && freezeAvailable(user, today)) return user.streak;
-  return 0;
+  return coverGap(user, today, protection) ? user.streak : 0;
+}
+
+export function addDays(day, n) {
+  return new Date(Date.parse(day) + n * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** Monday of the week `day` falls in (weeks run Monday to Sunday). */
+export function weekStart(day) {
+  const dow = (new Date(`${day}T00:00:00Z`).getUTCDay() + 6) % 7;
+  return addDays(day, -dow);
+}
+
+/**
+ * After a completion: if this week's distinct quest days reach the goal for
+ * the first time, bank a freeze. `daysThisWeek` includes `day`.
+ */
+export function weeklyReward(user, day, daysThisWeek, freezes) {
+  const week = weekStart(day);
+  const goal = user.weeklyGoal ?? DEFAULT_WEEKLY_GOAL;
+  if (daysThisWeek < goal || user.goalWeek === week) return { freezes, goalWeek: user.goalWeek ?? null, goalReached: false };
+  return { freezes: Math.min(FREEZE_BANK_MAX, freezes + 1), goalWeek: week, goalReached: true };
+}
+
+// ---------- context: feedback, weather, season ----------
+// Why someone voted a quest down. Each one nudges future picks differently.
+export const FEEDBACK_REASONS = {
+  'too-pricey': 'Too pricey',
+  'too-long': 'Takes too long',
+  'too-bold': 'Too far out of my comfort zone',
+  'not-my-vibe': 'Not my vibe',
+  'not-now': 'Wrong time or weather',
+};
+
+/** Turns feedback rows ({ questId, vote: 1|-1, reasons }) into scoring hints. */
+export function buildTaste(rows = []) {
+  const taste = { quests: new Map(), templates: new Map(), categories: new Map(), pricey: null, long: null, bold: null };
+  const bump = (m, k, v) => m.set(k, (m.get(k) ?? 0) + v);
+  const lowest = (cur, v) => (cur == null ? v : Math.min(cur, v));
+  for (const r of rows) {
+    const q = QUEST_BY_ID.get(r.questId);
+    if (!q) continue;
+    taste.quests.set(q.id, r.vote);
+    bump(taste.templates, q.template ?? q.id, r.vote);
+    const reasons = r.reasons ?? [];
+    if (r.vote > 0) bump(taste.categories, q.category, 1);
+    if (r.vote < 0 && reasons.includes('not-my-vibe')) bump(taste.categories, q.category, -1);
+    if (r.vote < 0 && reasons.includes('too-pricey') && q.budget > 0) taste.pricey = lowest(taste.pricey, q.budget);
+    if (r.vote < 0 && reasons.includes('too-long')) taste.long = lowest(taste.long, q.minutes);
+    if (r.vote < 0 && reasons.includes('too-bold')) taste.bold = lowest(taste.bold, q.boldness);
+  }
+  return taste;
+}
+
+const clampN = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const WET_CODES = new Set([51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81, 82, 85, 86, 95, 96, 99]);
+
+/**
+ * Open-Meteo daily values to a simple description:
+ * { code, tMax, tMin, precip, wet, cold, hot, nice, label }.
+ */
+export function describeWeather({ code, tMax, tMin = null, precip = 0 }) {
+  const wet = WET_CODES.has(code) || precip >= 60;
+  const snow = [71, 73, 75, 77, 85, 86].includes(code);
+  const cold = tMax <= 3;
+  const hot = tMax >= 31;
+  const nice = !wet && code <= 3 && tMax >= 12 && tMax <= 28;
+  const sky = snow ? 'Snow' : wet ? (code >= 95 ? 'Storms' : 'Rain') : code <= 1 ? 'Sunny' : code <= 3 ? 'Some clouds' : code <= 48 ? 'Fog' : 'Cloudy';
+  return { code, tMax, tMin, precip, wet, cold, hot, nice, label: `${sky}, ${Math.round(tMax)}°C` };
+}
+
+/** Score adjustments from feedback, today's weather and the season. */
+export function contextScore(quest, { taste = null, weather = null, season = null } = {}) {
+  let score = 0;
+  const reasons = [];
+  if (taste) {
+    const t = taste.templates.get(quest.template ?? quest.id) ?? 0;
+    const c = taste.categories.get(quest.category) ?? 0;
+    if (t > 0 || c > 0) reasons.push('Like quests you rated up');
+    score += clampN(t, -2, 2) * 1.5 + clampN(c, -3, 3) * 0.75;
+    if (taste.quests.get(quest.id) === 1) score += 1;
+    if (taste.pricey != null && quest.budget >= taste.pricey) score -= 1.5;
+    if (taste.long != null && quest.minutes >= taste.long * 0.8) score -= 1.5;
+    if (taste.bold != null && quest.boldness >= taste.bold) score -= 1.5;
+  }
+  if (weather) {
+    if (quest.setting === 'outdoor') {
+      if (weather.wet) score -= 3;
+      else if (weather.cold) score -= 1.5;
+      if (weather.hot && quest.energy >= 3) score -= 1.5;
+      if (weather.nice) {
+        score += 1.5;
+        reasons.push('Good weather for it today');
+      }
+    } else if (quest.setting === 'indoor' && (weather.wet || weather.cold)) {
+      score += 1;
+      reasons.push(weather.wet ? 'A good one for a rainy day' : 'Stays warm and indoors');
+    }
+  }
+  if (season && !quest.seasons) {
+    const boost = SEASON_TAGS[season.name] ?? {};
+    let b = 0;
+    for (const tag of quest.tags) b += boost[tag] ?? 0;
+    if (boost[`setting:${quest.setting}`]) b += boost[`setting:${quest.setting}`];
+    score += Math.min(b, 1);
+  }
+  return { score, reasons };
+}
+
+// Light seasonal leanings for regular quests.
+const SEASON_TAGS = {
+  winter: { calm: 0.5, cooking: 0.5, baking: 0.5, 'setting:indoor': 0.5 },
+  spring: { nature: 0.75, gardening: 0.75, explore: 0.25 },
+  summer: { nature: 0.5, sport: 0.5, 'setting:outdoor': 0.75 },
+  autumn: { nature: 0.5, cooking: 0.25, baking: 0.5, explore: 0.25 },
+};
+
+const NORTH_SEASONS = ['winter', 'winter', 'spring', 'spring', 'spring', 'summer', 'summer', 'summer', 'autumn', 'autumn', 'autumn', 'winter'];
+const FLIP = { winter: 'summer', summer: 'winter', spring: 'autumn', autumn: 'spring' };
+
+/** Meteorological season for a YYYY-MM-DD day. South of the equator they flip. */
+export function seasonOf(day, southern = false) {
+  const s = NORTH_SEASONS[Number(day.slice(5, 7)) - 1];
+  return southern ? FLIP[s] : s;
+}
+
+/** { name, next } where `next` is the season a week from now (for early access). */
+export function seasonContext(day, { southern = false, early = false } = {}) {
+  const name = seasonOf(day, southern);
+  const ahead = seasonOf(addDays(day, 7), southern);
+  return { name, early: early && ahead !== name ? ahead : null };
+}
+
+// undefined: not seasonal. false: out of season. string: the reason to show.
+function seasonalReason(quest, season) {
+  if (!quest.seasons) return undefined;
+  if (!season) return false;
+  if (quest.seasons.includes(season.name)) return `In season: ${season.name}`;
+  if (season.early && quest.seasons.includes(season.early)) return `Legend early access: ${season.early}`;
+  return false;
 }
