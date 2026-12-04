@@ -1,5 +1,6 @@
+import { timingSafeEqual } from 'node:crypto';
 import { CATALOGUE, CATEGORIES, QUESTS, TEMPLATE_COUNT } from '../data/quests.js';
-import { ADDONS, DELIVERY, TRAITS } from '../engine/recommend.js';
+import { ADDONS, DELIVERY, FEEDBACK_REASONS, TRAITS } from '../engine/recommend.js';
 import multipart from '@fastify/multipart';
 import { EmailTakenError } from '../store/db.js';
 import { MAX_UPLOAD_BYTES, PhotoError } from '../store/photos.js';
@@ -28,8 +29,51 @@ const userIdParams = {
 };
 
 const planId = { type: 'string', enum: ['free', 'explorer', 'legend'] };
+const questParams = {
+  type: 'object',
+  required: ['id', 'questId'],
+  properties: { id: { type: 'string', format: 'uuid' }, questId: { type: 'string', maxLength: 48 } },
+};
+const groupParams = { type: 'object', required: ['code'], properties: { code: { type: 'string', pattern: '^[A-Za-z0-9_-]{6,16}$' } } };
+const noteBody = {
+  type: ['object', 'null'],
+  additionalProperties: false,
+  properties: { note: { type: 'string', maxLength: 500 } },
+};
 
-export default async function api(app, { service }) {
+// ---------- sessions ----------
+// An HttpOnly cookie holds a random session token; the database stores only
+// its hash. SameSite=Lax keeps other sites from sending it with POSTs.
+export const SESSION_COOKIE = 'qv_session';
+
+function readCookie(req, name) {
+  for (const part of String(req.headers.cookie ?? '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return null;
+}
+
+export default async function api(app, { service, secureCookies = false, cronSecret = null }) {
+  const cookie = (value, maxAge) => [
+    `${SESSION_COOKIE}=${value}`, 'Path=/api', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAge}`, ...(secureCookies ? ['Secure'] : []),
+  ].join('; ');
+  const setSession = (reply, session) => reply.header('set-cookie', cookie(session.token, session.maxAge));
+
+  app.decorateRequest('userId', null);
+  async function authenticate(req) {
+    req.userId = await service.sessionUser(readCookie(req, SESSION_COOKIE));
+    return req.userId;
+  }
+  // Every /users/:id route: only the signed-in user may touch their own data.
+  async function self(req, reply) {
+    if (!(await authenticate(req))) return reply.code(401).send({ error: 'Sign in to continue' });
+    if (req.userId !== req.params.id) return reply.code(403).send({ error: 'Forbidden' });
+  }
+  async function signedIn(req, reply) {
+    if (!(await authenticate(req))) return reply.code(401).send({ error: 'Sign in to continue' });
+  }
+
   app.get('/meta', async () => ({
     categories: CATEGORIES,
     traits: Object.keys(TRAITS),
@@ -37,6 +81,7 @@ export default async function api(app, { service }) {
     templateCount: TEMPLATE_COUNT,
     delivery: DELIVERY,
     addons: Object.values(ADDONS),
+    ...service.capabilities(),
   }));
 
   app.get('/plans', async () => service.plans());
@@ -79,7 +124,8 @@ export default async function api(app, { service }) {
     },
   }, async (req, reply) => {
     try {
-      const user = await service.subscribe(req.body);
+      const { user, session } = await service.subscribe(req.body);
+      setSession(reply, session);
       reply.code(201);
       return user;
     } catch (e) {
@@ -88,53 +134,167 @@ export default async function api(app, { service }) {
     }
   });
 
-  app.get('/users/:id', { schema: { params: userIdParams } }, async (req) => service.getUser(req.params.id));
+  // ---------- sign-in ----------
+  app.post('/auth/link', {
+    schema: { body: { type: 'object', required: ['email'], additionalProperties: false, properties: { email: { type: 'string', format: 'email', maxLength: 200 } } } },
+    config: { rateLimit: { max: 10, timeWindow: '15 minutes' } },
+  }, async (req) => {
+    await service.requestLoginLink(req.body.email);
+    // Same answer whether or not the email has an account.
+    return { ok: true };
+  });
 
-  app.put('/users/:id/preferences', { schema: { params: userIdParams, body: preferences } },
+  app.post('/auth/verify', {
+    schema: { body: { type: 'object', required: ['token'], additionalProperties: false, properties: { token: { type: 'string', minLength: 20, maxLength: 100 } } } },
+    config: { rateLimit: { max: 20, timeWindow: '15 minutes' } },
+  }, async (req, reply) => {
+    const { user, session } = await service.verifyLoginLink(req.body.token);
+    setSession(reply, session);
+    return user;
+  });
+
+  // 204 when signed out, so a visitor's first page load isn't an error.
+  app.get('/auth/me', async (req, reply) => {
+    if (!(await authenticate(req))) return reply.code(204).send();
+    return service.getUser(req.userId);
+  });
+
+  app.post('/auth/logout', async (req, reply) => {
+    await service.logout(readCookie(req, SESSION_COOKIE));
+    reply.header('set-cookie', cookie('', 0));
+    return { ok: true };
+  });
+
+  // ---------- the signed-in user ----------
+  app.get('/users/:id', { schema: { params: userIdParams }, preHandler: self }, async (req) => service.getUser(req.params.id));
+
+  app.put('/users/:id/preferences', { schema: { params: userIdParams, body: preferences }, preHandler: self },
     async (req) => service.updatePreferences(req.params.id, req.body));
 
+  app.put('/users/:id/settings', {
+    preHandler: self,
+    schema: {
+      params: userIdParams,
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          weeklyGoal: { type: 'integer', minimum: 1, maximum: 7 },
+          nudge: {
+            type: 'object',
+            additionalProperties: false,
+            properties: { email: { type: 'boolean' }, push: { type: 'boolean' }, hour: { type: 'integer', minimum: 0, maximum: 23 } },
+          },
+          location: {
+            type: ['object', 'null'],
+            required: ['lat', 'lon'],
+            additionalProperties: false,
+            properties: { lat: { type: 'number', minimum: -90, maximum: 90 }, lon: { type: 'number', minimum: -180, maximum: 180 } },
+          },
+        },
+      },
+    },
+  }, async (req) => service.updateSettings(req.params.id, req.body));
+
   app.put('/users/:id/plan', {
+    preHandler: self,
     schema: { params: userIdParams, body: { type: 'object', required: ['plan'], properties: { plan: planId } } },
   }, async (req) => service.changePlan(req.params.id, req.body.plan));
 
   app.put('/users/:id/timezone', {
+    preHandler: self,
     schema: {
       params: userIdParams,
       body: { type: 'object', required: ['timeZone'], additionalProperties: false, properties: { timeZone: { type: 'string', minLength: 1, maxLength: 64 } } },
     },
   }, async (req) => service.changeTimeZone(req.params.id, req.body.timeZone));
 
-  app.get('/users/:id/quests/today', { schema: { params: userIdParams } }, async (req) => service.todaysQuests(req.params.id));
+  app.get('/users/:id/quests/today', { schema: { params: userIdParams }, preHandler: self }, async (req) => service.todaysQuests(req.params.id));
 
-  app.post('/users/:id/quests/reroll', { schema: { params: userIdParams } }, async (req) => service.reroll(req.params.id));
+  app.post('/users/:id/quests/reroll', { schema: { params: userIdParams }, preHandler: self }, async (req) => service.reroll(req.params.id));
 
   app.post('/users/:id/quests/:questId/complete', {
+    preHandler: self,
+    // Optional: a short note about how it went, shown in the quest log.
+    schema: { params: questParams, body: noteBody },
+  }, async (req) => service.complete(req.params.id, req.params.questId, req.body?.note ?? null));
+
+  // Thumbs up (1), down (-1) or cleared (0). Reasons only go with a thumbs down.
+  app.put('/users/:id/quests/:questId/feedback', {
+    preHandler: self,
     schema: {
-      params: {
-        type: 'object',
-        required: ['id', 'questId'],
-        properties: { id: { type: 'string', format: 'uuid' }, questId: { type: 'string', maxLength: 48 } },
-      },
-      // Optional: a short note about how it went, shown in the quest log.
+      params: questParams,
       body: {
-        type: ['object', 'null'],
+        type: 'object',
+        required: ['vote'],
         additionalProperties: false,
-        properties: { note: { type: 'string', maxLength: 500 } },
+        properties: {
+          vote: { type: 'integer', enum: [-1, 0, 1] },
+          reasons: { type: 'array', maxItems: 5, uniqueItems: true, items: { type: 'string', enum: Object.keys(FEEDBACK_REASONS) } },
+        },
       },
     },
-  }, async (req) => service.complete(req.params.id, req.params.questId, req.body?.note ?? null));
+  }, async (req) => service.setFeedback(req.params.id, req.params.questId, req.body.vote, req.body.reasons ?? []));
+
+  // ---------- group quests ----------
+  app.post('/users/:id/quests/:questId/group', { schema: { params: questParams }, preHandler: self },
+    async (req) => service.createGroup(req.params.id, req.params.questId));
+
+  app.get('/users/:id/groups', { schema: { params: userIdParams }, preHandler: self }, async (req) => service.listGroups(req.params.id));
+
+  // Anyone with the link sees the quest and who invited them; members also
+  // see who else is in.
+  app.get('/groups/:code', { schema: { params: groupParams } }, async (req) => {
+    await authenticate(req);
+    return service.getGroup(req.params.code, req.userId);
+  });
+
+  app.post('/groups/:code/join', { schema: { params: groupParams }, preHandler: signedIn },
+    async (req) => service.joinGroup(req.params.code, req.userId));
+
+  app.post('/groups/:code/complete', { schema: { params: groupParams, body: noteBody }, preHandler: signedIn },
+    async (req) => service.completeGroup(req.params.code, req.userId, req.body?.note ?? null));
+
+  // ---------- reminders ----------
+  app.post('/users/:id/push', {
+    preHandler: self,
+    schema: {
+      params: userIdParams,
+      body: {
+        type: 'object',
+        required: ['endpoint', 'keys'],
+        properties: {
+          endpoint: { type: 'string', format: 'uri', pattern: '^https://', maxLength: 1000 },
+          keys: {
+            type: 'object',
+            required: ['p256dh', 'auth'],
+            properties: { p256dh: { type: 'string', maxLength: 200 }, auth: { type: 'string', maxLength: 100 } },
+          },
+        },
+      },
+    },
+  }, async (req) => service.savePushSubscription(req.params.id, { endpoint: req.body.endpoint, keys: { p256dh: req.body.keys.p256dh, auth: req.body.keys.auth } }));
+
+  app.delete('/users/:id/push', {
+    preHandler: self,
+    schema: { params: userIdParams, body: { type: 'object', required: ['endpoint'], properties: { endpoint: { type: 'string', maxLength: 1000 } } } },
+  }, async (req) => service.deletePushSubscription(req.params.id, req.body.endpoint));
+
+  // Called hourly by the Worker's cron trigger. Needs its own secret: the
+  // edge secret alone would let any visitor through the Worker call it.
+  app.post('/cron/nudge', async (req, reply) => {
+    const given = Buffer.from(String(req.headers['x-cron-secret'] ?? ''));
+    const expected = Buffer.from(cronSecret ?? '');
+    if (!cronSecret || given.length !== expected.length || !timingSafeEqual(given, expected)) return reply.code(404).send({ error: 'Not found' });
+    return service.runNudges();
+  });
 
   // ---------- photos ----------
   // One file per request, nothing else in the form.
   await app.register(multipart, { limits: { fileSize: MAX_UPLOAD_BYTES, files: 1, fields: 0, parts: 1 } });
 
-  const questParams = {
-    type: 'object',
-    required: ['id', 'questId'],
-    properties: { id: { type: 'string', format: 'uuid' }, questId: { type: 'string', maxLength: 48 } },
-  };
-
   app.post('/users/:id/quests/:questId/photo', {
+    preHandler: self,
     schema: { params: questParams },
     // Decoding images costs CPU; a person doesn't need more than this.
     config: { rateLimit: { max: 30, timeWindow: '1 hour' } },
@@ -158,6 +318,7 @@ export default async function api(app, { service }) {
   });
 
   app.get('/users/:id/photos/:photoId', {
+    preHandler: self,
     schema: {
       params: { type: 'object', required: ['id', 'photoId'], properties: { id: { type: 'string', format: 'uuid' }, photoId: { type: 'string', format: 'uuid' } } },
       querystring: { type: 'object', additionalProperties: false, properties: { size: { type: 'string', enum: ['full', 'thumb'] } } },
@@ -174,5 +335,5 @@ export default async function api(app, { service }) {
     }
   });
 
-  app.get('/users/:id/history', { schema: { params: userIdParams } }, async (req) => service.history(req.params.id));
+  app.get('/users/:id/history', { schema: { params: userIdParams }, preHandler: self }, async (req) => service.history(req.params.id));
 }

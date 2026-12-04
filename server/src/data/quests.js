@@ -20,6 +20,8 @@ const q = (id, category, title, description, o) => ({
   social: o.social ?? 'either',
   setting: o.setting ?? 'either',
   xp: o.xp ?? 10 * ((o.boldness ?? 1) + (o.energy ?? 1)),
+  // Seasonal quests are only picked in these seasons (Legend: a week early).
+  ...(o.seasons ? { seasons: o.seasons } : {}),
 });
 
 export const CATEGORIES = [
@@ -259,6 +261,19 @@ const TEMPLATES = {
     values: ['yoga', 'pilates', 'tai chi', 'salsa', 'swing dance', 'spin', 'barre', 'Zumba'],
   },
 };
+
+// Seasonal quests: picked only in their season, a week early on Legend.
+// Seasons are meteorological and flip south of the equator.
+BASE.push(
+  q('sea-win-01', 'food', 'Make a hot drink from scratch', 'Make hot chocolate, mulled cider or spiced tea from real ingredients, no packets. Drink it somewhere with a view of the cold.', { energy: 1, budget: 1, minutes: 30, setting: 'indoor', tags: ['cooking', 'calm'], seasons: ['winter'] }),
+  q('sea-win-02', 'outdoors', 'Catch the first light', 'Winter sunrises come late. Be outside for one, with a warm drink, and stay until the sky turns blue.', { energy: 2, minutes: 45, boldness: 2, setting: 'outdoor', tags: ['nature', 'mindful'], seasons: ['winter'] }),
+  q('sea-spr-01', 'outdoors', 'Find five signs of spring', 'Walk until you have found five signs of spring: buds, blossom, birdsong, a bee, new shoots. Photograph each one.', { energy: 2, minutes: 45, setting: 'outdoor', tags: ['nature', 'explore'], seasons: ['spring'] }),
+  q('sea-spr-02', 'kindness', 'Swap seeds or cuttings', 'Offer seeds or plant cuttings to a neighbour or a local group, and take some of theirs.', { energy: 1, minutes: 45, boldness: 2, social: 'either', tags: ['gardening', 'community'], seasons: ['spring'] }),
+  q('sea-sum-01', 'outdoors', 'Watch the sun set from up high', 'Find the highest public spot you can reach and watch the whole sunset from it.', { energy: 2, minutes: 90, boldness: 1, setting: 'outdoor', tags: ['nature', 'views'], seasons: ['summer'] }),
+  q('sea-sum-02', 'social', 'Picnic with one rule', 'Hold a picnic with friends where every dish must be one colour. Bring a blanket and a game.', { energy: 1, budget: 1, minutes: 120, boldness: 1, social: 'group', setting: 'outdoor', tags: ['hosting', 'silly'], seasons: ['summer'] }),
+  q('sea-aut-01', 'creative', 'Make something from fallen leaves', 'Collect fallen leaves in as many colours as you can and make a picture, a garland or a pressed-leaf card.', { energy: 1, minutes: 45, setting: 'either', tags: ['drawing', 'nature'], seasons: ['autumn'] }),
+  q('sea-aut-02', 'food', 'Cook with something in season', 'Buy one ingredient that is in season right now (squash, apples, mushrooms) and cook a dish you have never made with it.', { energy: 2, budget: 1, minutes: 90, boldness: 2, setting: 'indoor', tags: ['cooking'], seasons: ['autumn'] }),
+);
 
 // "the best advice they have been given" -> "the-best-advice-they". Cut at a
 // word boundary so ids stay readable.

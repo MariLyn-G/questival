@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { buildApp } from '../src/app.js';
 import { createDb } from '../src/store/db.js';
 import { createCache } from '../src/store/cache.js';
-import { currentStreak, nextDayStart, nextStreak, todayKey } from '../src/engine/recommend.js';
+import { sessionInject } from './sessions.js';
+import { FREEZE_BANK_MAX, currentStreak, nextDayStart, nextStreak, todayKey, weekStart, weeklyReward } from '../src/engine/recommend.js';
 
 let clock = new Date('2026-12-02T12:00:00Z');
 // Always in-memory, so these tests can move the clock freely even when the
@@ -16,7 +17,7 @@ const app = await buildApp({
 test.after(() => app.close());
 
 const call = async (method, url, payload) => {
-  const res = await app.inject({ method, url, payload });
+  const res = await sessionInject(app)({ method, url, payload });
   return { status: res.statusCode, body: res.json() };
 };
 const at = (iso) => { clock = new Date(iso); };
@@ -137,6 +138,8 @@ test('streak breaks on a missed day without protection', async () => {
 test('paid plans forgive one missed day a week', async () => {
   at('2026-12-02T12:00:00Z');
   const user = await subscribe({ plan: 'explorer' });
+  // A goal this week can't reach, so no freeze is banked and only the plan's cover counts.
+  await call('PUT', `/api/users/${user.id}/settings`, { weeklyGoal: 7 });
   await completeFirstOpen(user.id); // day 1
   addDays(1);
   await completeFirstOpen(user.id); // day 2
@@ -149,14 +152,57 @@ test('paid plans forgive one missed day a week', async () => {
 
 test('streak rules', () => {
   const u = { streak: 5, lastCompletedDay: '2026-12-01', streakFreezeDay: null };
-  assert.deepEqual(nextStreak(u, '2026-12-01'), { streak: 5, freezeDay: null });
-  assert.deepEqual(nextStreak(u, '2026-12-02'), { streak: 6, freezeDay: null });
-  assert.deepEqual(nextStreak(u, '2026-12-03'), { streak: 1, freezeDay: null });
-  assert.deepEqual(nextStreak(u, '2026-12-03', true), { streak: 6, freezeDay: '2026-12-02' });
-  assert.deepEqual(nextStreak(u, '2026-12-04', true), { streak: 1, freezeDay: null });
+  const r = (streak, freezeDay = null, freezes = 0, usedFreezes = 0) => ({ streak, freezeDay, freezes, usedFreezes });
+  assert.deepEqual(nextStreak(u, '2026-12-01'), r(5));
+  assert.deepEqual(nextStreak(u, '2026-12-02'), r(6));
+  assert.deepEqual(nextStreak(u, '2026-12-03'), r(1));
+  assert.deepEqual(nextStreak(u, '2026-12-03', true), r(6, '2026-12-02'));
+  assert.deepEqual(nextStreak(u, '2026-12-04', true), r(1));
   assert.equal(currentStreak(u, '2026-12-03'), 0);
   assert.equal(currentStreak(u, '2026-12-03', true), 5);
   assert.equal(currentStreak({ ...u, streakFreezeDay: '2026-11-28' }, '2026-12-03', true), 0);
+
+  // Banked freezes cover missed days, after the plan's weekly cover.
+  const banked = { ...u, streakFreezes: 2 };
+  assert.deepEqual(nextStreak(banked, '2026-12-03'), r(6, null, 1, 1));
+  assert.deepEqual(nextStreak(banked, '2026-12-04'), r(6, null, 0, 2));
+  assert.deepEqual(nextStreak(banked, '2026-12-05'), r(1, null, 2));
+  assert.deepEqual(nextStreak(banked, '2026-12-04', true), r(6, '2026-12-03', 1, 1));
+  assert.equal(currentStreak(banked, '2026-12-04'), 5);
+  assert.equal(currentStreak(banked, '2026-12-05'), 0);
+});
+
+test('weeks run Monday to Sunday and a goal banks one freeze a week', () => {
+  assert.equal(weekStart('2026-12-02'), '2026-11-30'); // Wednesday
+  assert.equal(weekStart('2026-11-30'), '2026-11-30'); // Monday
+  assert.equal(weekStart('2026-12-06'), '2026-11-30'); // Sunday
+  const u = { weeklyGoal: 3, goalWeek: null };
+  assert.deepEqual(weeklyReward(u, '2026-12-02', 2, 0), { freezes: 0, goalWeek: null, goalReached: false });
+  assert.deepEqual(weeklyReward(u, '2026-12-02', 3, 0), { freezes: 1, goalWeek: '2026-11-30', goalReached: true });
+  assert.deepEqual(weeklyReward({ ...u, goalWeek: '2026-11-30' }, '2026-12-03', 4, 1), { freezes: 1, goalWeek: '2026-11-30', goalReached: false });
+  assert.equal(weeklyReward(u, '2026-12-02', 3, FREEZE_BANK_MAX).freezes, FREEZE_BANK_MAX, 'the bank is capped');
+});
+
+test('meeting the weekly goal earns a freeze that saves a free streak', async () => {
+  at('2026-11-30T12:00:00Z'); // Monday
+  const user = await subscribe();
+  const goal = await call('PUT', `/api/users/${user.id}/settings`, { weeklyGoal: 2 });
+  assert.equal(goal.body.week.goal, 2);
+  assert.equal((await call('PUT', `/api/users/${user.id}/settings`, { weeklyGoal: 9 })).status, 400);
+  await completeFirstOpen(user.id);
+  addDays(1);
+  const second = (await completeFirstOpen(user.id)).result;
+  assert.equal(second.goalReached, true);
+  assert.equal(second.user.streakFreezes, 1);
+  assert.deepEqual(second.user.week.days, ['2026-11-30', '2026-12-01']);
+  addDays(1);
+  assert.equal((await completeFirstOpen(user.id)).result.goalReached, false, 'once a week');
+  addDays(2); // missed Thursday
+  assert.equal((await call('GET', `/api/users/${user.id}`)).body.streak, 3, 'the freeze holds the streak');
+  const after = (await completeFirstOpen(user.id)).result;
+  assert.equal(after.user.streak, 4);
+  assert.equal(after.usedFreezes, 1);
+  assert.equal(after.user.streakFreezes, 0);
 });
 
 test('completion notes are saved and shown in history', async () => {

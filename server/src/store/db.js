@@ -3,7 +3,7 @@
 
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
-import { nextStreak } from '../engine/recommend.js';
+import { nextStreak, weekStart, weeklyReward } from '../engine/recommend.js';
 
 // Idempotent: safe to run on every start and on databases created by older
 // versions. Workers run it under an advisory lock so they don't race.
@@ -53,6 +53,77 @@ CREATE TABLE IF NOT EXISTS daily_lists (
   quests  jsonb NOT NULL,
   PRIMARY KEY (user_id, day)
 );
+
+-- Streak freezes earned from weekly goals, reminders and local weather.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_freezes integer NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS weekly_goal integer NOT NULL DEFAULT 3;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS goal_week date;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS nudge jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_nudge_day date;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS location jsonb;
+-- Group quest completions don't count toward the daily limit.
+ALTER TABLE completions ADD COLUMN IF NOT EXISTS group_id uuid;
+
+-- Sign-in. Only SHA-256 hashes of tokens are stored.
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash text PRIMARY KEY,
+  user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
+CREATE TABLE IF NOT EXISTS login_tokens (
+  token_hash text PRIMARY KEY,
+  user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at timestamptz NOT NULL
+);
+
+-- Thumbs up or down on a quest, with optional reasons.
+CREATE TABLE IF NOT EXISTS feedback (
+  user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  quest_id   text NOT NULL,
+  vote       smallint NOT NULL,
+  reasons    text[] NOT NULL DEFAULT '{}',
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, quest_id)
+);
+
+CREATE TABLE IF NOT EXISTS quest_groups (
+  id         uuid PRIMARY KEY,
+  code       text NOT NULL UNIQUE,
+  owner_id   uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  quest_id   text NOT NULL,
+  day        date NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS group_members (
+  group_id  uuid NOT NULL REFERENCES quest_groups(id) ON DELETE CASCADE,
+  user_id   uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  joined_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (group_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS group_members_user ON group_members (user_id);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  endpoint   text PRIMARY KEY,
+  user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  keys       jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS push_subscriptions_user ON push_subscriptions (user_id);
+
+-- The API connects as the table owner, which bypasses row-level security.
+-- With RLS on and no policies, hosted Postgres REST APIs (e.g. Supabase's)
+-- can't read these tables with public keys.
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE completions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE daily_lists ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE login_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE feedback ENABLE ROW LEVEL SECURITY;
+ALTER TABLE quest_groups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE group_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE push_subscriptions ENABLE ROW LEVEL SECURITY;
 `;
 
 // Daily lists older than this are deleted when a new one is saved.
@@ -60,13 +131,22 @@ const DAILY_KEEP_DAYS = 7;
 
 export class EmailTakenError extends Error {}
 
-const USER_DEFAULTS = { plan: 'free', xp: 0, streak: 0, lastCompletedDay: null, streakFreezeDay: null, timeZoneChangedAt: null };
+const USER_DEFAULTS = {
+  plan: 'free', xp: 0, streak: 0, lastCompletedDay: null, streakFreezeDay: null, timeZoneChangedAt: null,
+  streakFreezes: 0, weeklyGoal: 3, goalWeek: null, nudge: {}, lastNudgeDay: null, location: null,
+};
 
 class MemoryDb {
   users = new Map();
   emails = new Map();
   completions = new Map(); // userId -> [{ questId, day, note, createdAt }]
   dailies = new Map(); // `${userId}:${day}` -> { rerolls, quests }
+  sessions = new Map(); // tokenHash -> { userId, expiresAt }
+  loginTokens = new Map(); // tokenHash -> { userId, expiresAt }
+  feedback = new Map(); // `${userId}:${questId}` -> { questId, vote, reasons }
+  groups = new Map(); // id -> group
+  members = new Map(); // groupId -> Map(userId -> joinedAt)
+  pushSubs = new Map(); // endpoint -> { userId, endpoint, keys }
 
   async init() {}
   async close() {}
@@ -93,11 +173,106 @@ class MemoryDb {
     const u = this.users.get(id);
     return u ? structuredClone(u) : null;
   }
+  async getUserByEmail(email) {
+    const id = this.emails.get(email);
+    return id ? this.getUser(id) : null;
+  }
   async updateUser(id, patch) {
     const u = this.users.get(id);
     if (!u) return null;
-    Object.assign(u, patch);
+    if ('email' in patch && patch.email !== u.email) {
+      if (patch.email && this.emails.has(patch.email)) throw new EmailTakenError();
+      if (u.email) this.emails.delete(u.email);
+      if (patch.email) this.emails.set(patch.email, id);
+    }
+    Object.assign(u, structuredClone(patch));
     return structuredClone(u);
+  }
+  async listUsersWithNudges() {
+    return [...this.users.values()].filter((u) => u.nudge?.email || u.nudge?.push).map((u) => structuredClone(u));
+  }
+
+  // ---------- sign-in ----------
+  async createSession(tokenHash, userId, expiresAt) {
+    this.sessions.set(tokenHash, { userId, expiresAt });
+  }
+  async getSession(tokenHash) {
+    const s = this.sessions.get(tokenHash);
+    return s ? { ...s } : null;
+  }
+  async deleteSession(tokenHash) {
+    this.sessions.delete(tokenHash);
+  }
+  async createLoginToken(tokenHash, userId, expiresAt) {
+    this.loginTokens.set(tokenHash, { userId, expiresAt });
+  }
+  /** Single use: returns the user id and deletes the token, or null. */
+  async consumeLoginToken(tokenHash, now) {
+    const t = this.loginTokens.get(tokenHash);
+    this.loginTokens.delete(tokenHash);
+    return t && t.expiresAt > now.toISOString() ? t.userId : null;
+  }
+
+  // ---------- feedback ----------
+  async setFeedback(userId, questId, vote, reasons = []) {
+    const key = `${userId}:${questId}`;
+    if (!vote) this.feedback.delete(key);
+    else this.feedback.set(key, { userId, questId, vote, reasons: [...reasons] });
+  }
+  async listFeedback(userId) {
+    return [...this.feedback.values()].filter((f) => f.userId === userId).map(({ questId, vote, reasons }) => ({ questId, vote, reasons: [...reasons] }));
+  }
+
+  // ---------- groups ----------
+  async createGroup({ ownerId, questId, day, code }) {
+    const group = { id: randomUUID(), code, ownerId, questId, day, createdAt: new Date().toISOString() };
+    this.groups.set(group.id, group);
+    this.members.set(group.id, new Map([[ownerId, group.createdAt]]));
+    return { ...group };
+  }
+  async getGroupByCode(code) {
+    for (const g of this.groups.values()) if (g.code === code) return { ...g };
+    return null;
+  }
+  async getGroupForQuest(ownerId, questId, day) {
+    for (const g of this.groups.values()) if (g.ownerId === ownerId && g.questId === questId && g.day === day) return { ...g };
+    return null;
+  }
+  async addGroupMember(groupId, userId, maxMembers = Infinity) {
+    const m = this.members.get(groupId);
+    if (!m) return false;
+    if (m.has(userId)) return true;
+    if (m.size >= maxMembers) return false;
+    m.set(userId, new Date().toISOString());
+    return true;
+  }
+  /** Members with whether they completed the quest on or after the group's day. */
+  async groupMembers(groupId) {
+    const g = this.groups.get(groupId);
+    const m = this.members.get(groupId);
+    if (!g || !m) return [];
+    return [...m.entries()].sort((a, b) => a[1].localeCompare(b[1])).map(([userId]) => ({
+      userId,
+      name: this.users.get(userId)?.name ?? 'Someone',
+      done: this.#rows(userId).some((c) => c.questId === g.questId && c.day >= g.day),
+    }));
+  }
+  async listUserGroups(userId, sinceDay) {
+    const out = [];
+    for (const g of this.groups.values()) if (g.day >= sinceDay && this.members.get(g.id)?.has(userId)) out.push({ ...g });
+    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  // ---------- web push ----------
+  async savePushSubscription(userId, { endpoint, keys }) {
+    this.pushSubs.set(endpoint, { userId, endpoint, keys: { ...keys } });
+  }
+  async deletePushSubscription(endpoint, userId = null) {
+    const s = this.pushSubs.get(endpoint);
+    if (s && (!userId || s.userId === userId)) this.pushSubs.delete(endpoint);
+  }
+  async listPushSubscriptions(userId) {
+    return [...this.pushSubs.values()].filter((s) => s.userId === userId).map(({ endpoint, keys }) => ({ endpoint, keys }));
   }
   #rows(userId) {
     return this.completions.get(userId) ?? [];
@@ -123,8 +298,16 @@ class MemoryDb {
     for (const c of this.#rows(userId)) if (!m.has(c.questId) || m.get(c.questId) < c.day) m.set(c.questId, c.day);
     return m;
   }
+  /** Quests completed on `day` from the user's own list (group quests excluded). */
   async completedOnDay(userId, day) {
-    return this.#rows(userId).filter((c) => c.day === day).map((c) => c.questId);
+    return this.#rows(userId).filter((c) => c.day === day && !c.groupId).map((c) => c.questId);
+  }
+  async hasCompletion(userId, questId, day) {
+    return this.#rows(userId).some((c) => c.questId === questId && c.day === day);
+  }
+  /** Distinct days with at least one completion, on or after `fromDay`. */
+  async completionDays(userId, fromDay) {
+    return [...new Set(this.#rows(userId).filter((c) => c.day >= fromDay).map((c) => c.day))].sort();
   }
   async listCompletions(userId, limit = 50) {
     return this.#rows(userId)
@@ -140,18 +323,20 @@ class MemoryDb {
     c.photoId = photoId;
     return { previous };
   }
-  async completeQuest(userId, questId, xp, day, { maxPerDay = Infinity, protection = false, note = null } = {}) {
+  async completeQuest(userId, questId, xp, day, { maxPerDay = Infinity, protection = false, note = null, groupId = null } = {}) {
     const u = this.users.get(userId);
     if (!u) return null;
     let rows = this.completions.get(userId);
     if (!rows) this.completions.set(userId, (rows = []));
     if (rows.some((c) => c.questId === questId && c.day === day)) return { user: structuredClone(u), alreadyDone: true };
-    if (rows.filter((c) => c.day === day).length >= maxPerDay) return { user: structuredClone(u), limitReached: true };
-    rows.push({ questId, day, note, photoId: null, createdAt: new Date().toISOString() });
-    const { streak, freezeDay } = nextStreak(u, day, protection);
-    Object.assign(u, { streak, streakFreezeDay: freezeDay, xp: u.xp + xp });
+    if (!groupId && rows.filter((c) => c.day === day && !c.groupId).length >= maxPerDay) return { user: structuredClone(u), limitReached: true };
+    rows.push({ questId, day, note, photoId: null, groupId, createdAt: new Date().toISOString() });
+    const s = nextStreak(u, day, protection);
+    const week = new Set(rows.filter((c) => c.day >= weekStart(day)).map((c) => c.day)).size;
+    const reward = weeklyReward(u, day, week, s.freezes);
+    Object.assign(u, { streak: s.streak, streakFreezeDay: s.freezeDay, streakFreezes: reward.freezes, goalWeek: reward.goalWeek, xp: u.xp + xp });
     if (!u.lastCompletedDay || u.lastCompletedDay < day) u.lastCompletedDay = day;
-    return { user: structuredClone(u), alreadyDone: false };
+    return { user: structuredClone(u), alreadyDone: false, goalReached: reward.goalReached, usedFreezes: s.usedFreezes };
   }
 }
 
@@ -170,8 +355,16 @@ const rowToUser = (r) =>
     streak: r.streak,
     lastCompletedDay: isoDay(r.last_completed_day),
     streakFreezeDay: isoDay(r.streak_freeze_day),
+    streakFreezes: r.streak_freezes,
+    weeklyGoal: r.weekly_goal,
+    goalWeek: isoDay(r.goal_week),
+    nudge: r.nudge ?? {},
+    lastNudgeDay: isoDay(r.last_nudge_day),
+    location: r.location ?? null,
     createdAt: r.created_at.toISOString(),
   };
+
+const rowToGroup = (r) => r && { id: r.id, code: r.code, ownerId: r.owner_id, questId: r.quest_id, day: isoDay(r.day), createdAt: r.created_at.toISOString() };
 
 class PostgresDb {
   constructor(url) {
@@ -213,27 +406,182 @@ class PostgresDb {
     const { rows } = await this.pool.query('SELECT * FROM users WHERE id = $1', [id]);
     return rowToUser(rows[0]) ?? null;
   }
+  async getUserByEmail(email) {
+    const { rows } = await this.pool.query('SELECT * FROM users WHERE email = $1', [email]);
+    return rowToUser(rows[0]) ?? null;
+  }
   async updateUser(id, patch) {
-    const cols = { preferences: 'preferences', plan: 'plan', name: 'name', timeZone: 'time_zone', timeZoneChangedAt: 'time_zone_changed_at' };
+    const cols = {
+      preferences: 'preferences', plan: 'plan', name: 'name', email: 'email', timeZone: 'time_zone', timeZoneChangedAt: 'time_zone_changed_at',
+      weeklyGoal: 'weekly_goal', nudge: 'nudge', lastNudgeDay: 'last_nudge_day', location: 'location',
+    };
+    const json = new Set(['nudge', 'location', 'preferences']);
     const sets = [];
     const vals = [id];
     for (const [k, col] of Object.entries(cols)) {
       if (k in patch) {
-        vals.push(patch[k]);
+        vals.push(json.has(k) && patch[k] != null ? JSON.stringify(patch[k]) : patch[k]);
         sets.push(`${col} = $${vals.length}`);
       }
     }
     if (!sets.length) return this.getUser(id);
-    const { rows } = await this.pool.query(`UPDATE users SET ${sets.join(', ')} WHERE id = $1 RETURNING *`, vals);
-    return rowToUser(rows[0]) ?? null;
+    try {
+      const { rows } = await this.pool.query(`UPDATE users SET ${sets.join(', ')} WHERE id = $1 RETURNING *`, vals);
+      return rowToUser(rows[0]) ?? null;
+    } catch (e) {
+      if (e.code === '23505') throw new EmailTakenError();
+      throw e;
+    }
+  }
+  async listUsersWithNudges() {
+    const { rows } = await this.pool.query("SELECT * FROM users WHERE (nudge->>'email')::boolean OR (nudge->>'push')::boolean");
+    return rows.map(rowToUser);
+  }
+
+  // ---------- sign-in ----------
+  async createSession(tokenHash, userId, expiresAt) {
+    await this.pool.query('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)', [tokenHash, userId, expiresAt]);
+    // Opportunistic cleanup of this user's expired sessions.
+    await this.pool.query('DELETE FROM sessions WHERE user_id = $1 AND expires_at < now()', [userId]);
+  }
+  async getSession(tokenHash) {
+    const { rows } = await this.pool.query('SELECT user_id, expires_at FROM sessions WHERE token_hash = $1', [tokenHash]);
+    return rows[0] ? { userId: rows[0].user_id, expiresAt: rows[0].expires_at.toISOString() } : null;
+  }
+  async deleteSession(tokenHash) {
+    await this.pool.query('DELETE FROM sessions WHERE token_hash = $1', [tokenHash]);
+  }
+  async createLoginToken(tokenHash, userId, expiresAt) {
+    await this.pool.query('DELETE FROM login_tokens WHERE expires_at < now()');
+    await this.pool.query('INSERT INTO login_tokens (token_hash, user_id, expires_at) VALUES ($1, $2, $3)', [tokenHash, userId, expiresAt]);
+  }
+  async consumeLoginToken(tokenHash, now) {
+    const { rows } = await this.pool.query('DELETE FROM login_tokens WHERE token_hash = $1 RETURNING user_id, expires_at', [tokenHash]);
+    return rows[0] && rows[0].expires_at > now ? rows[0].user_id : null;
+  }
+
+  // ---------- feedback ----------
+  async setFeedback(userId, questId, vote, reasons = []) {
+    if (!vote) {
+      await this.pool.query('DELETE FROM feedback WHERE user_id = $1 AND quest_id = $2', [userId, questId]);
+      return;
+    }
+    await this.pool.query(
+      `INSERT INTO feedback (user_id, quest_id, vote, reasons) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id, quest_id) DO UPDATE SET vote = EXCLUDED.vote, reasons = EXCLUDED.reasons, updated_at = now()`,
+      [userId, questId, vote, reasons],
+    );
+  }
+  async listFeedback(userId) {
+    const { rows } = await this.pool.query('SELECT quest_id, vote, reasons FROM feedback WHERE user_id = $1', [userId]);
+    return rows.map((r) => ({ questId: r.quest_id, vote: r.vote, reasons: r.reasons }));
+  }
+
+  // ---------- groups ----------
+  async createGroup({ ownerId, questId, day, code }) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        'INSERT INTO quest_groups (id, code, owner_id, quest_id, day) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+        [randomUUID(), code, ownerId, questId, day],
+      );
+      await client.query('INSERT INTO group_members (group_id, user_id) VALUES ($1, $2)', [rows[0].id, ownerId]);
+      await client.query('COMMIT');
+      return rowToGroup(rows[0]);
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+  async getGroupByCode(code) {
+    const { rows } = await this.pool.query('SELECT * FROM quest_groups WHERE code = $1', [code]);
+    return rowToGroup(rows[0]) ?? null;
+  }
+  async getGroupForQuest(ownerId, questId, day) {
+    const { rows } = await this.pool.query('SELECT * FROM quest_groups WHERE owner_id = $1 AND quest_id = $2 AND day = $3 LIMIT 1', [ownerId, questId, day]);
+    return rowToGroup(rows[0]) ?? null;
+  }
+  async addGroupMember(groupId, userId, maxMembers = 1000) {
+    // Locks the group row so two joins can't both take the last place.
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT 1 FROM quest_groups WHERE id = $1 FOR UPDATE', [groupId]);
+      const { rows: [{ n, mine }] } = await client.query(
+        'SELECT count(*)::int AS n, bool_or(user_id = $2) AS mine FROM group_members WHERE group_id = $1',
+        [groupId, userId],
+      );
+      if (mine) {
+        await client.query('ROLLBACK');
+        return true;
+      }
+      if (n >= maxMembers) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+      await client.query('INSERT INTO group_members (group_id, user_id) VALUES ($1, $2)', [groupId, userId]);
+      await client.query('COMMIT');
+      return true;
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+  async groupMembers(groupId) {
+    const { rows } = await this.pool.query(
+      `SELECT m.user_id, u.name, EXISTS (
+         SELECT 1 FROM completions c WHERE c.user_id = m.user_id AND c.quest_id = g.quest_id AND c.day >= g.day
+       ) AS done
+       FROM group_members m JOIN quest_groups g ON g.id = m.group_id JOIN users u ON u.id = m.user_id
+       WHERE m.group_id = $1 ORDER BY m.joined_at`,
+      [groupId],
+    );
+    return rows.map((r) => ({ userId: r.user_id, name: r.name, done: r.done }));
+  }
+  async listUserGroups(userId, sinceDay) {
+    const { rows } = await this.pool.query(
+      `SELECT g.* FROM quest_groups g JOIN group_members m ON m.group_id = g.id
+       WHERE m.user_id = $1 AND g.day >= $2 ORDER BY g.created_at DESC`,
+      [userId, sinceDay],
+    );
+    return rows.map(rowToGroup);
+  }
+
+  // ---------- web push ----------
+  async savePushSubscription(userId, { endpoint, keys }) {
+    await this.pool.query(
+      `INSERT INTO push_subscriptions (endpoint, user_id, keys) VALUES ($1, $2, $3)
+       ON CONFLICT (endpoint) DO UPDATE SET user_id = EXCLUDED.user_id, keys = EXCLUDED.keys`,
+      [endpoint, userId, JSON.stringify(keys)],
+    );
+  }
+  async deletePushSubscription(endpoint, userId = null) {
+    await this.pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1 AND ($2::uuid IS NULL OR user_id = $2::uuid)', [endpoint, userId]);
+  }
+  async listPushSubscriptions(userId) {
+    const { rows } = await this.pool.query('SELECT endpoint, keys FROM push_subscriptions WHERE user_id = $1', [userId]);
+    return rows.map((r) => ({ endpoint: r.endpoint, keys: r.keys }));
   }
   async lastDoneDays(userId) {
     const { rows } = await this.pool.query('SELECT quest_id, max(day) AS day FROM completions WHERE user_id = $1 GROUP BY quest_id', [userId]);
     return new Map(rows.map((r) => [r.quest_id, isoDay(r.day)]));
   }
   async completedOnDay(userId, day) {
-    const { rows } = await this.pool.query('SELECT quest_id FROM completions WHERE user_id = $1 AND day = $2', [userId, day]);
+    const { rows } = await this.pool.query('SELECT quest_id FROM completions WHERE user_id = $1 AND day = $2 AND group_id IS NULL', [userId, day]);
     return rows.map((r) => r.quest_id);
+  }
+  async hasCompletion(userId, questId, day) {
+    const { rowCount } = await this.pool.query('SELECT 1 FROM completions WHERE user_id = $1 AND quest_id = $2 AND day = $3', [userId, questId, day]);
+    return rowCount > 0;
+  }
+  async completionDays(userId, fromDay) {
+    const { rows } = await this.pool.query('SELECT DISTINCT day FROM completions WHERE user_id = $1 AND day >= $2 ORDER BY day', [userId, fromDay]);
+    return rows.map((r) => isoDay(r.day));
   }
   async getDaily(userId, day) {
     const { rows } = await this.pool.query('SELECT rerolls, quests FROM daily_lists WHERE user_id = $1 AND day = $2', [userId, day]);
@@ -253,10 +601,10 @@ class PostgresDb {
   }
   async listCompletions(userId, limit = 50) {
     const { rows } = await this.pool.query(
-      'SELECT quest_id, day, note, photo_id, created_at FROM completions WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2',
+      'SELECT quest_id, day, note, photo_id, group_id, created_at FROM completions WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2',
       [userId, limit],
     );
-    return rows.map((r) => ({ questId: r.quest_id, day: isoDay(r.day), note: r.note, photoId: r.photo_id, createdAt: r.created_at.toISOString() }));
+    return rows.map((r) => ({ questId: r.quest_id, day: isoDay(r.day), note: r.note, photoId: r.photo_id, groupId: r.group_id, createdAt: r.created_at.toISOString() }));
   }
   async setCompletionPhoto(userId, questId, day, photoId) {
     // The subquery reads the old value before the update, in one statement.
@@ -269,7 +617,7 @@ class PostgresDb {
     );
     return rows.length ? { previous: rows[0].previous } : null;
   }
-  async completeQuest(userId, questId, xp, day, { maxPerDay = Infinity, protection = false, note = null } = {}) {
+  async completeQuest(userId, questId, xp, day, { maxPerDay = Infinity, protection = false, note = null, groupId = null } = {}) {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -280,31 +628,35 @@ class PostgresDb {
         return null;
       }
       const ins = await client.query(
-        'INSERT INTO completions (user_id, quest_id, day, note) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING',
-        [userId, questId, day, note],
+        'INSERT INTO completions (user_id, quest_id, day, note, group_id) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING',
+        [userId, questId, day, note, groupId],
       );
       if (ins.rowCount === 0) {
         await client.query('ROLLBACK');
         return { user, alreadyDone: true };
       }
       // The user row is locked FOR UPDATE, so parallel requests can't both pass this check.
-      const { rows: [{ n }] } = await client.query(
-        'SELECT count(*)::int AS n FROM completions WHERE user_id = $1 AND day = $2',
-        [userId, day],
+      const { rows: [{ n, week }] } = await client.query(
+        `SELECT count(*) FILTER (WHERE day = $2 AND group_id IS NULL)::int AS n,
+                count(DISTINCT day) FILTER (WHERE day >= $3::date)::int AS week
+         FROM completions WHERE user_id = $1 AND day >= LEAST($2::date, $3::date)`,
+        [userId, day, weekStart(day)],
       );
-      if (n > maxPerDay) {
+      if (!groupId && n > maxPerDay) {
         await client.query('ROLLBACK');
         return { user, limitReached: true };
       }
-      const { streak, freezeDay } = nextStreak(user, day, protection);
+      const s = nextStreak(user, day, protection);
+      const reward = weeklyReward(user, day, week, s.freezes);
       const { rows } = await client.query(
         `UPDATE users SET xp = xp + $2, streak = $3, streak_freeze_day = $4,
-           last_completed_day = GREATEST(last_completed_day, $5::date)
+           last_completed_day = GREATEST(last_completed_day, $5::date),
+           streak_freezes = $6, goal_week = $7
          WHERE id = $1 RETURNING *`,
-        [userId, xp, streak, freezeDay, day],
+        [userId, xp, s.streak, s.freezeDay, day, reward.freezes, reward.goalWeek],
       );
       await client.query('COMMIT');
-      return { user: rowToUser(rows[0]), alreadyDone: false };
+      return { user: rowToUser(rows[0]), alreadyDone: false, goalReached: reward.goalReached, usedFreezes: s.usedFreezes };
     } catch (e) {
       await client.query('ROLLBACK').catch(() => {});
       throw e;

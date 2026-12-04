@@ -8,6 +8,7 @@ import { buildApp } from '../src/app.js';
 import { createDb } from '../src/store/db.js';
 import { createCache } from '../src/store/cache.js';
 import { createPhotoStore } from '../src/store/photos.js';
+import { sessionInject } from './sessions.js';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'questival-photos-'));
 const app = await buildApp({
@@ -19,7 +20,7 @@ test.after(async () => {
 });
 
 const json = async (method, url, payload) => {
-  const res = await app.inject({ method, url, payload });
+  const res = await sessionInject(app)({ method, url, payload });
   return { status: res.statusCode, body: res.json() };
 };
 
@@ -28,7 +29,7 @@ async function upload(url, bytes, { filename = 'photo.jpg', type = 'image/jpeg' 
   const form = new FormData();
   form.append('photo', new Blob([bytes], { type }), filename);
   const req = new Request('http://x', { method: 'POST', body: form });
-  const res = await app.inject({
+  const res = await sessionInject(app)({
     method: 'POST', url, headers: { 'content-type': req.headers.get('content-type') }, payload: Buffer.from(await req.arrayBuffer()),
   });
   return { status: res.statusCode, body: res.json() };
@@ -66,7 +67,7 @@ test('upload is resized, rotated upright and stripped of metadata', async () => 
   const r = await upload(`/api/users/${user.id}/quests/${quest.id}/photo`, await phonePhoto());
   assert.equal(r.status, 200, JSON.stringify(r.body));
 
-  const full = await app.inject({ method: 'GET', url: r.body.photo.full });
+  const full = await sessionInject(app)({ method: 'GET', url: r.body.photo.full });
   assert.equal(full.statusCode, 200);
   assert.equal(full.headers['content-type'], 'image/webp');
   assert.match(full.headers['cache-control'], /private/);
@@ -76,7 +77,7 @@ test('upload is resized, rotated upright and stripped of metadata', async () => 
   assert.equal(meta.exif, undefined, 'no EXIF');
   assert.equal(meta.orientation, undefined, 'no orientation flag left to apply twice');
 
-  const thumb = await sharp((await app.inject({ method: 'GET', url: r.body.photo.thumb })).rawPayload).metadata();
+  const thumb = await sharp((await sessionInject(app)({ method: 'GET', url: r.body.photo.thumb })).rawPayload).metadata();
   assert.ok(Math.max(thumb.width, thumb.height) <= 400);
 
   const hist = await json('GET', `/api/users/${user.id}/history`);
@@ -90,8 +91,8 @@ test('a second upload replaces the first and deletes it', async () => {
   const first = await upload(`/api/users/${user.id}/quests/${quest.id}/photo`, await phonePhoto());
   const second = await upload(`/api/users/${user.id}/quests/${quest.id}/photo`, await sharp({ create: { width: 800, height: 800, channels: 3, background: '#c6ff3d' } }).png().toBuffer(), { filename: 'b.png', type: 'image/png' });
   assert.equal(second.status, 200);
-  assert.equal((await app.inject({ method: 'GET', url: first.body.photo.full })).statusCode, 404);
-  assert.equal((await app.inject({ method: 'GET', url: second.body.photo.full })).statusCode, 200);
+  assert.equal((await sessionInject(app)({ method: 'GET', url: first.body.photo.full })).statusCode, 404);
+  assert.equal((await sessionInject(app)({ method: 'GET', url: second.body.photo.full })).statusCode, 200);
   const files = await fs.readdir(path.join(dir, user.id));
   assert.equal(files.length, 2, 'only the new full and thumb files remain');
 });
@@ -119,6 +120,6 @@ test('a photo is only served under its owner', async () => {
   const { body } = await upload(`/api/users/${a.user.id}/quests/${a.quest.id}/photo`, await phonePhoto());
   const photoId = body.photo.full.split('/').pop();
   const b = await userWithCompletedQuest();
-  assert.equal((await app.inject({ method: 'GET', url: `/api/users/${b.user.id}/photos/${photoId}` })).statusCode, 404);
-  assert.equal((await app.inject({ method: 'GET', url: `/api/users/${a.user.id}/photos/..%2F..%2Fetc%2Fpasswd` })).statusCode, 400);
+  assert.equal((await sessionInject(app)({ method: 'GET', url: `/api/users/${b.user.id}/photos/${photoId}` })).statusCode, 404);
+  assert.equal((await sessionInject(app)({ method: 'GET', url: `/api/users/${a.user.id}/photos/..%2F..%2Fetc%2Fpasswd` })).statusCode, 400);
 });

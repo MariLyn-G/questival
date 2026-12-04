@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { buildApp, parseTrustProxy } from '../src/app.js';
 import { recommend, normalisePreferences } from '../src/engine/recommend.js';
 import { createCache } from '../src/store/cache.js';
+import { sessionInject } from './sessions.js';
 
 const app = await buildApp({ logger: false, rateLimitMax: 0, serveStatic: false });
 test.after(() => app.close());
@@ -11,7 +12,7 @@ test.after(() => app.close());
 const email = `ana+${Date.now()}@example.test`;
 
 const json = async (method, url, payload) => {
-  const res = await app.inject({ method, url, payload });
+  const res = await sessionInject(app)({ method, url, payload });
   return { status: res.statusCode, body: res.json() };
 };
 

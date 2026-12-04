@@ -1,15 +1,36 @@
 // Business logic. Routes stay thin; the hot paths here are read-through
 // cached so a typical request costs one Redis GET and some arithmetic.
 
+import { createHash, randomBytes } from 'node:crypto';
 import { QUEST_BY_ID } from './data/quests.js';
 import { processPhoto } from './store/photos.js';
-import { PLANS, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart, normalisePreferences, recommend, todayKey } from './engine/recommend.js';
+import { buttonEmail } from './notify.js';
+import {
+  FEEDBACK_REASONS, PLANS, addDays, buildTaste, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart,
+  normalisePreferences, recommend, seasonContext, todayKey, weekStart,
+} from './engine/recommend.js';
 
 const USER_TTL = 300; // seconds
 const DAILY_TTL = 36 * 3600;
 // Changing time zone moves the user's "today". Without a limit, flipping
 // between UTC+14 and UTC-12 would give two days' worth of quests at once.
 export const TIME_ZONE_CHANGE_DAYS = 7;
+export const SESSION_DAYS = 60;
+export const LOGIN_LINK_MINUTES = 20;
+const LINKS_PER_EMAIL_PER_HOUR = 5;
+// Group quests: up to this many people, open to join and complete for a
+// couple of days after the quest's day, with a little bonus XP.
+export const GROUP_MAX = 8;
+export const GROUP_OPEN_DAYS = 2;
+export const GROUP_BONUS_XP = 10;
+// A reminder goes out in the first few hours after the chosen hour, so an
+// hourly cron that misses a run still delivers it.
+const NUDGE_WINDOW_HOURS = 4;
+
+export const hashToken = (t) => createHash('sha256').update(String(t)).digest('hex');
+const newToken = () => randomBytes(32).toString('base64url');
+const normEmail = (e) => (e ? String(e).trim().toLowerCase() : null);
+const roundCoord = (v) => Math.round(v * 10) / 10;
 
 export class HttpError extends Error {
   constructor(status, message) {
@@ -18,15 +39,42 @@ export class HttpError extends Error {
   }
 }
 
-export function createService({ db, cache, photos = null, now = () => new Date() }) {
+export function createService({
+  db, cache, photos = null, now = () => new Date(),
+  mailer = { configured: false, send: async () => false },
+  pusher = { publicKey: null, send: async () => 'unconfigured' },
+  weather = null, // (lat, lon, day) -> description or null
+  appUrl = 'http://localhost:3000',
+  log = console,
+}) {
   const userKey = (id) => `user:${id}`;
   const dailyKey = (id, day) => `daily:${id}:${day}`;
+  const sessionKey = (hash) => `sess:${hash}`;
   const planOf = (user) => PLANS[user.plan] ?? PLANS.free;
   const dayOf = (user) => todayKey(now(), user.timeZone);
+  const link = (params) => `${appUrl.replace(/\/$/, '')}/?${new URLSearchParams(params)}`;
 
-  // What the API returns: the stored streak only counts while it is unbroken.
-  function present(user) {
-    return { ...user, streak: currentStreak(user, dayOf(user), planOf(user).streakProtection) };
+  // What the API returns: the stored streak only counts while it is unbroken,
+  // plus this week's progress toward the weekly goal.
+  async function present(user) {
+    const today = dayOf(user);
+    const start = weekStart(today);
+    const { lastNudgeDay, ...rest } = user;
+    return {
+      ...rest,
+      streak: currentStreak(user, today, planOf(user).streakProtection),
+      week: { start, goal: user.weeklyGoal ?? 3, days: await db.completionDays(user.id, start) },
+    };
+  }
+
+  // Weather (if the user shared a rough location) and season for a day.
+  async function contextFor(user, day) {
+    const loc = user.location;
+    let wx = null;
+    if (loc && weather) {
+      try { wx = await weather(loc.lat, loc.lon, day); } catch { wx = null; }
+    }
+    return { weather: wx, season: seasonContext(day, { southern: (loc?.lat ?? 1) < 0, early: planOf(user).earlySeasonal }) };
   }
 
   async function loadUser(id) {
@@ -48,12 +96,16 @@ export function createService({ db, cache, photos = null, now = () => new Date()
   async function buildDaily(user, day, rerolls = 0, keep = null, avoid = []) {
     const plan = planOf(user);
     keep ??= await db.completedOnDay(user.id, day);
+    const ctx = await contextFor(user, day);
     const fresh = recommend(user.preferences, {
       seed: `${user.id}:${day}:${rerolls}`,
       count: Math.max(0, plan.questsPerDay - keep.length),
       exclude: new Set([...avoid, ...keep]),
       lastDone: await db.lastDoneDays(user.id),
       today: day,
+      taste: buildTaste(await db.listFeedback(user.id)),
+      weather: ctx.weather,
+      season: ctx.season,
     });
     const keptQuests = keep.map((id) => ({ ...QUEST_BY_ID.get(id), match: null, reasons: ['Completed today'] }));
     return {
@@ -68,21 +120,96 @@ export function createService({ db, cache, photos = null, now = () => new Date()
     };
   }
 
-  function hydrate(daily, user) {
+  async function votesOf(userId) {
+    return new Map((await db.listFeedback(userId)).map((f) => [f.questId, { vote: f.vote, reasons: f.reasons }]));
+  }
+
+  async function hydrate(daily, user) {
     const plan = planOf(user);
+    const [ctx, votes] = await Promise.all([contextFor(user, daily.day), votesOf(user.id)]);
     return {
       day: daily.day,
       nextDayAt: nextDayStart(now(), user.timeZone).toISOString(),
       capacity: dailyCapacity(user.preferences),
       rerollsUsed: daily.rerolls,
       rerollsLeft: Math.max(0, plan.rerollsPerDay - daily.rerolls),
+      context: { weather: ctx.weather, season: ctx.season.name },
       quests: daily.quests.map((q) => ({
         ...QUEST_BY_ID.get(q.id),
         match: q.match,
         reasons: q.reasons,
         completed: daily.completed.includes(q.id),
+        feedback: votes.get(q.id) ?? null,
       })),
     };
+  }
+
+  // Bonus XP for a quest done as part of an open group with at least one friend in it.
+  async function groupBonus(userId, questId, day) {
+    for (const g of await db.listUserGroups(userId, addDays(day, -GROUP_OPEN_DAYS))) {
+      if (g.questId === questId && (await db.groupMembers(g.id)).length >= 2) return GROUP_BONUS_XP;
+    }
+    return 0;
+  }
+
+  async function startSession(userId) {
+    const token = newToken();
+    const expiresAt = new Date(now().getTime() + SESSION_DAYS * 86_400_000).toISOString();
+    await db.createSession(hashToken(token), userId, expiresAt);
+    return { token, maxAge: SESSION_DAYS * 86_400 };
+  }
+
+  function groupOpen(group, user) {
+    return dayDiff(group.day, dayOf(user)) <= GROUP_OPEN_DAYS;
+  }
+
+  async function groupView(group, viewer) {
+    const members = await db.groupMembers(group.id);
+    const quest = QUEST_BY_ID.get(group.questId) ?? null;
+    const isMember = Boolean(viewer && members.some((m) => m.userId === viewer.id));
+    const owner = members.find((m) => m.userId === group.ownerId);
+    return {
+      code: group.code,
+      inviteUrl: link({ join: group.code }),
+      day: group.day,
+      openUntil: addDays(group.day, GROUP_OPEN_DAYS),
+      open: viewer ? groupOpen(group, viewer) : dayDiff(group.day, todayKey(now())) <= GROUP_OPEN_DAYS,
+      quest,
+      bonusXp: GROUP_BONUS_XP,
+      ownerName: owner?.name ?? 'A friend',
+      isOwner: viewer?.id === group.ownerId,
+      isMember,
+      size: members.length,
+      max: GROUP_MAX,
+      // Only members see who else is in and who has finished.
+      members: isMember ? members.map((m) => ({ name: m.name, done: m.done, you: m.userId === viewer.id })) : null,
+    };
+  }
+
+  async function sendNudge(user, day) {
+    const daily = await getDaily(user, day);
+    const open = daily.quests.find((q) => !daily.completed.includes(q.id));
+    if (!open) return 0;
+    const quest = QUEST_BY_ID.get(open.id);
+    const url = link({ from: 'nudge' });
+    let sent = 0;
+    if (user.nudge?.email && user.email) {
+      const ok = await mailer.send({
+        to: user.email,
+        subject: `Today's quest: ${quest.title}`,
+        text: `${quest.title}\n\n${quest.description}\n\nOpen it: ${url}\n\nYou get this because you turned on daily reminders. Turn them off in Settings.`,
+        html: buttonEmail({ heading: quest.title, body: quest.description, button: 'Open my quest', url, footer: 'You get this because you turned on daily reminders. Turn them off in Settings.' }),
+      });
+      if (ok) sent++;
+    }
+    if (user.nudge?.push) {
+      for (const sub of await db.listPushSubscriptions(user.id)) {
+        const r = await pusher.send(sub, { title: 'Your quest is ready', body: quest.title, url: '/?from=nudge' });
+        if (r === 'gone') await db.deletePushSubscription(sub.endpoint);
+        if (r === 'sent') sent++;
+      }
+    }
+    return sent;
   }
 
   // The database holds the daily list; the cache holds a copy. Losing the
@@ -119,20 +246,69 @@ export function createService({ db, cache, photos = null, now = () => new Date()
   return {
     plans: () => Object.values(PLANS),
 
+    capabilities: () => ({ push: pusher.publicKey, email: mailer.configured, feedbackReasons: FEEDBACK_REASONS }),
+
     previewCapacity: (rawPrefs) => dailyCapacity(normalisePreferences(rawPrefs)),
 
     previewQuests(rawPrefs, count = 3) {
       const prefs = normalisePreferences(rawPrefs);
+      const day = todayKey(now());
       // Anonymous preview: same prefs on the same day give the same results.
-      return recommend(prefs, { seed: `preview:${todayKey(now())}:${JSON.stringify(prefs)}`, count: Math.min(count, 5) });
+      return recommend(prefs, { seed: `preview:${day}:${JSON.stringify(prefs)}`, count: Math.min(count, 5), season: seasonContext(day) });
     },
 
+    // ---------- sign-in ----------
     async subscribe({ name, email, preferences, plan = 'free', timeZone = 'UTC' }) {
       if (!PLANS[plan]) throw new HttpError(400, 'Unknown plan');
       if (!isValidTimeZone(timeZone)) throw new HttpError(400, 'Unknown time zone');
-      const user = await db.createUser({ name, email, timeZone, preferences: normalisePreferences(preferences) });
+      const user = await db.createUser({ name, email: normEmail(email), timeZone, preferences: normalisePreferences(preferences) });
       const withPlan = plan === 'free' ? user : await db.updateUser(user.id, { plan });
-      return present(await writeUser(withPlan));
+      return { user: await present(await writeUser(withPlan)), session: await startSession(user.id) };
+    },
+
+    /** Emails a one-time sign-in link. Says nothing about whether the email has an account. */
+    async requestLoginLink(rawEmail) {
+      const email = normEmail(rawEmail);
+      if ((await cache.incr(`linkmail:${hashToken(email)}`, 3600)) > LINKS_PER_EMAIL_PER_HOUR) return;
+      const user = await db.getUserByEmail(email);
+      if (!user) return;
+      const token = newToken();
+      await db.createLoginToken(hashToken(token), user.id, new Date(now().getTime() + LOGIN_LINK_MINUTES * 60_000).toISOString());
+      const url = link({ login: token });
+      try {
+        await mailer.send({
+          to: email,
+          subject: 'Your Questival sign-in link',
+          text: `Hi ${user.name},\n\nOpen this link to sign in. It works once and expires in ${LOGIN_LINK_MINUTES} minutes:\n${url}\n\nIf you didn't ask for it, ignore this email.`,
+          html: buttonEmail({ heading: `Hi ${user.name}`, body: `Tap the button to sign in. The link works once and expires in ${LOGIN_LINK_MINUTES} minutes.`, button: 'Sign me in', url, footer: 'If you didn\'t ask for this, ignore this email.' }),
+        });
+      } catch (e) {
+        log.error?.(e);
+      }
+    },
+
+    async verifyLoginLink(token) {
+      const userId = await db.consumeLoginToken(hashToken(token), now());
+      if (!userId) throw new HttpError(400, 'That sign-in link has expired or was already used. Ask for a new one.');
+      return { user: await present(await loadUser(userId)), session: await startSession(userId) };
+    },
+
+    /** The user id a session token belongs to, or null. */
+    async sessionUser(token) {
+      if (!token) return null;
+      const hash = hashToken(token);
+      const cached = await cache.get(sessionKey(hash));
+      if (cached) return cached;
+      const s = await db.getSession(hash);
+      if (!s || s.expiresAt <= now().toISOString()) return null;
+      await cache.set(sessionKey(hash), s.userId, USER_TTL);
+      return s.userId;
+    },
+
+    async logout(token) {
+      if (!token) return;
+      const hash = hashToken(token);
+      await Promise.all([db.deleteSession(hash), cache.del(sessionKey(hash))]);
     },
 
     async getUser(id) {
@@ -145,6 +321,27 @@ export function createService({ db, cache, photos = null, now = () => new Date()
       // New preferences mean today's open quests should be re-picked.
       await repickDaily(user);
       return present(await writeUser(user));
+    },
+
+    /** Weekly goal, reminders and the rough location used for weather. */
+    async updateSettings(id, { weeklyGoal, nudge, location }) {
+      const user = await loadUser(id);
+      const patch = {};
+      if (weeklyGoal !== undefined) patch.weeklyGoal = weeklyGoal;
+      if (nudge !== undefined) {
+        const next = { ...user.nudge, ...nudge };
+        if (next.email && !user.email) throw new HttpError(400, 'Add an email address to get reminders by email');
+        if (next.push && !pusher.publicKey) throw new HttpError(400, 'Push reminders are not set up on this server');
+        patch.nudge = { email: Boolean(next.email), push: Boolean(next.push), hour: next.hour ?? 8 };
+      }
+      let moved = false;
+      if (location !== undefined) {
+        patch.location = location && { lat: roundCoord(location.lat), lon: roundCoord(location.lon) };
+        moved = JSON.stringify(patch.location) !== JSON.stringify(user.location ?? null);
+      }
+      const updated = await db.updateUser(id, patch);
+      if (moved) await repickDaily(updated);
+      return present(await writeUser(updated));
     },
 
     async changeTimeZone(id, timeZone) {
@@ -196,7 +393,8 @@ export function createService({ db, cache, photos = null, now = () => new Date()
       if (!daily.quests.some((q) => q.id === questId)) throw new HttpError(400, 'That quest is not on today\'s list');
       const quest = QUEST_BY_ID.get(questId);
       const plan = planOf(user);
-      const result = await db.completeQuest(id, questId, quest.xp, day, {
+      const xp = quest.xp + (await groupBonus(id, questId, day));
+      const result = await db.completeQuest(id, questId, xp, day, {
         maxPerDay: plan.questsPerDay,
         protection: plan.streakProtection,
         note: note?.trim() || null,
@@ -208,15 +406,32 @@ export function createService({ db, cache, photos = null, now = () => new Date()
         await cache.set(dailyKey(id, day), daily, DAILY_TTL);
       }
       await writeUser(result.user);
-      return { user: present(result.user), xpEarned: result.alreadyDone ? 0 : quest.xp, alreadyDone: result.alreadyDone };
+      return {
+        user: await present(result.user),
+        xpEarned: result.alreadyDone ? 0 : xp,
+        alreadyDone: result.alreadyDone,
+        goalReached: Boolean(result.goalReached),
+        usedFreezes: result.usedFreezes ?? 0,
+      };
+    },
+
+    // ---------- feedback ----------
+    async setFeedback(id, questId, vote, reasons = []) {
+      await loadUser(id);
+      if (!QUEST_BY_ID.has(questId)) throw new HttpError(404, 'Unknown quest');
+      const clean = vote < 0 ? [...new Set(reasons.filter((r) => r in FEEDBACK_REASONS))] : [];
+      await db.setFeedback(id, questId, vote, clean);
+      return { questId, feedback: vote ? { vote, reasons: clean } : null };
     },
 
     async history(id) {
       await loadUser(id);
-      const rows = await db.listCompletions(id);
-      return rows.map(({ photoId, ...r }) => ({
+      const [rows, votes] = await Promise.all([db.listCompletions(id), votesOf(id)]);
+      return rows.map(({ photoId, groupId, ...r }) => ({
         ...r,
+        group: Boolean(groupId),
         quest: QUEST_BY_ID.get(r.questId) ?? null,
+        feedback: votes.get(r.questId) ?? null,
         photo: photoId ? { full: `/api/users/${id}/photos/${photoId}`, thumb: `/api/users/${id}/photos/${photoId}?size=thumb` } : null,
       }));
     },
@@ -225,7 +440,7 @@ export function createService({ db, cache, photos = null, now = () => new Date()
     async addPhoto(id, questId, upload) {
       const user = await loadUser(id);
       const day = dayOf(user);
-      if (!(await db.completedOnDay(id, day)).includes(questId)) {
+      if (!(await db.hasCompletion(id, questId, day))) {
         throw new HttpError(409, 'Complete the quest first, then add a photo');
       }
       const photoId = await photos.put(id, await processPhoto(upload));
@@ -241,6 +456,102 @@ export function createService({ db, cache, photos = null, now = () => new Date()
     async getPhoto(id, photoId, size) {
       await loadUser(id);
       return photos.read(id, photoId, size);
+    },
+
+    // ---------- group quests ----------
+    async createGroup(id, questId) {
+      const user = await loadUser(id);
+      if (!planOf(user).groupQuests) throw new HttpError(403, 'Group quests come with the Legend pass');
+      const day = dayOf(user);
+      const daily = await getDaily(user, day);
+      if (!daily.quests.some((q) => q.id === questId)) throw new HttpError(400, 'That quest is not on today\'s list');
+      const quest = QUEST_BY_ID.get(questId);
+      if (quest.social === 'solo') throw new HttpError(400, 'That one is a solo quest');
+      const group = (await db.getGroupForQuest(id, questId, day))
+        ?? await db.createGroup({ ownerId: id, questId, day, code: randomBytes(6).toString('base64url') });
+      return groupView(group, user);
+    },
+
+    async getGroup(code, viewerId = null) {
+      const group = await db.getGroupByCode(code);
+      if (!group) throw new HttpError(404, 'That invite link doesn\'t work. Ask for a new one.');
+      return groupView(group, viewerId ? await loadUser(viewerId) : null);
+    },
+
+    async joinGroup(code, id) {
+      const user = await loadUser(id);
+      const group = await db.getGroupByCode(code);
+      if (!group) throw new HttpError(404, 'That invite link doesn\'t work. Ask for a new one.');
+      if (!groupOpen(group, user)) throw new HttpError(410, 'This group quest has ended');
+      if (!(await db.addGroupMember(group.id, id, GROUP_MAX))) throw new HttpError(409, 'This group is full');
+      return groupView(group, user);
+    },
+
+    async completeGroup(code, id, note = null) {
+      const user = await loadUser(id);
+      const group = await db.getGroupByCode(code);
+      if (!group) throw new HttpError(404, 'Group not found');
+      if (!(await db.groupMembers(group.id)).some((m) => m.userId === id)) throw new HttpError(403, 'Join the group first');
+      if (!groupOpen(group, user)) throw new HttpError(410, 'This group quest has ended');
+      const day = dayOf(user);
+      const daily = await getDaily(user, day);
+      // On the user's own list (the host, usually): a normal completion.
+      if (daily.quests.some((q) => q.id === group.questId)) return this.complete(id, group.questId, note);
+      const quest = QUEST_BY_ID.get(group.questId);
+      const plan = planOf(user);
+      const result = await db.completeQuest(id, group.questId, quest.xp + GROUP_BONUS_XP, day, {
+        protection: plan.streakProtection, note: note?.trim() || null, groupId: group.id,
+      });
+      if (!result) throw new HttpError(404, 'User not found');
+      await writeUser(result.user);
+      return {
+        user: await present(result.user),
+        xpEarned: result.alreadyDone ? 0 : quest.xp + GROUP_BONUS_XP,
+        alreadyDone: result.alreadyDone,
+        goalReached: Boolean(result.goalReached),
+        usedFreezes: result.usedFreezes ?? 0,
+      };
+    },
+
+    async listGroups(id) {
+      const user = await loadUser(id);
+      const groups = await db.listUserGroups(id, addDays(dayOf(user), -GROUP_OPEN_DAYS - 1));
+      return Promise.all(groups.map((g) => groupView(g, user)));
+    },
+
+    // ---------- reminders ----------
+    async savePushSubscription(id, sub) {
+      await loadUser(id);
+      if (!pusher.publicKey) throw new HttpError(400, 'Push reminders are not set up on this server');
+      await db.savePushSubscription(id, sub);
+      return { ok: true };
+    },
+
+    async deletePushSubscription(id, endpoint) {
+      await db.deletePushSubscription(endpoint, id);
+      return { ok: true };
+    },
+
+    /** Run by the hourly cron. Sends each opted-in user one reminder a day. */
+    async runNudges() {
+      const stats = { checked: 0, sent: 0, failed: 0 };
+      for (const user of await db.listUsersWithNudges()) {
+        stats.checked++;
+        try {
+          const day = dayOf(user);
+          if (user.lastNudgeDay === day) continue;
+          const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: user.timeZone, hour: 'numeric', hourCycle: 'h23' }).format(now()));
+          const from = user.nudge?.hour ?? 8;
+          if (hour < from || hour >= from + NUDGE_WINDOW_HOURS) continue;
+          const sent = await sendNudge(user, day);
+          await writeUser(await db.updateUser(user.id, { lastNudgeDay: day }));
+          stats.sent += sent;
+        } catch (e) {
+          stats.failed++;
+          log.error?.(e);
+        }
+      }
+      return stats;
     },
   };
 }

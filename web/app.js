@@ -4,7 +4,8 @@
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
-const STORE = 'questival:userId';
+// A group invite opened before signing up waits here until there's an account.
+const PENDING_JOIN = 'questival:pendingJoin';
 
 // ---------- category look (colour, icon, quester class) ----------
 const CAT = {
@@ -37,7 +38,7 @@ const PILL_COLORS = { time: '#B9A8FF', budget: '#FFD23F', bold: '#8BE8FF', energ
 
 const state = {
   meta: null, plans: [], catalog: [], user: null, today: null, history: [],
-  pendingPlan: 'free', editing: false, featuredId: null, filter: 'all', timer: null,
+  pendingPlan: 'free', editing: false, featuredId: null, filter: 'all', timer: null, groups: [], reasonsOpen: null,
   quiz: { interests: new Set(['urban', 'food']), social: 40, minutes: 60, budget: 1, boldness: 2, energy: 2, delivery: 'app', touched: new Set() },
 };
 
@@ -47,12 +48,15 @@ const storage = {
   set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch { /* private mode */ } },
 };
 
+// The session is an HttpOnly cookie, sent automatically on same-origin calls.
 async function api(path, { method = 'GET', body } = {}) {
   const res = await fetch(`/api${path}`, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && state.user && path !== '/auth/me') signedOut('Your session ended. Sign in again to continue.');
   if (!res.ok) throw Object.assign(new Error(data.error || data.message || `Request failed (${res.status}). Try again.`), { status: res.status });
   return data;
 }
+const me = (path = '') => `/users/${state.user.id}${path}`;
 
 function el(tag, props = {}, ...kids) {
   const n = document.createElement(tag);
@@ -300,7 +304,7 @@ function refreshSample() {
 async function submitQuiz() {
   if (state.editing && state.user) {
     try {
-      state.user = await api(`/users/${state.user.id}/preferences`, { method: 'PUT', body: quizPrefs() });
+      state.user = await api(me('/preferences'), { method: 'PUT', body: quizPrefs() });
       toast(state.today?.quests.every((q) => q.completed) ? 'Profile saved. Tomorrow\'s quests will use it.' : 'Profile saved. Today\'s open quests are re-picked.');
       openDashboard();
     } catch (e) { toast(e.message); }
@@ -339,16 +343,17 @@ async function submitSignup(e) {
   const btn = $('#signup-submit');
   btn.disabled = true;
   try {
-    const body = { name: f.elements.name.value.trim(), plan: state.pendingPlan, preferences: quizPrefs(), timeZone: browserTimeZone() };
-    const email = f.elements.email.value.trim();
-    if (email) body.email = email;
+    const body = { name: f.elements.name.value.trim(), plan: state.pendingPlan, preferences: quizPrefs(), timeZone: browserTimeZone(), email: f.elements.email.value.trim() };
     state.user = await api('/subscriptions', { method: 'POST', body });
-    storage.set(STORE, state.user.id);
+    setSignedIn(true);
     $('#signup').close();
     f.reset();
-    openDashboard();
+    await openDashboard();
+    resumePendingJoin();
   } catch (err) {
-    $('#signup-error').textContent = err.status === 409 ? 'That email already has a pass. Use another one or leave it blank.' : err.message;
+    const taken = err.status === 409;
+    $('#signup-error').textContent = taken ? 'That email already has a pass.' : err.message;
+    $('#signup-to-signin').hidden = !taken;
   } finally {
     btn.disabled = false;
   }
@@ -371,9 +376,10 @@ async function openDashboard() {
 }
 
 async function refreshDashboard() {
-  const id = state.user.id;
-  const [user, today, history] = await Promise.all([api(`/users/${id}`), api(`/users/${id}/quests/today`), api(`/users/${id}/history`).catch(() => [])]);
-  Object.assign(state, { user, today, history });
+  const [user, today, history, groups] = await Promise.all([
+    api(me()), api(me('/quests/today')), api(me('/history')).catch(() => []), api(me('/groups')).catch(() => []),
+  ]);
+  Object.assign(state, { user, today, history, groups });
   syncTimeZone();
   if (!today.quests.some((q) => q.id === state.featuredId && !q.completed)) {
     state.featuredId = (today.quests.find((q) => !q.completed) ?? today.quests[0])?.id ?? null;
@@ -389,7 +395,7 @@ async function syncTimeZone() {
   if (tzSynced || !state.user || state.user.timeZone === tz) return;
   tzSynced = true;
   try {
-    state.user = await api(`/users/${state.user.id}/timezone`, { method: 'PUT', body: { timeZone: tz } });
+    state.user = await api(me('/timezone'), { method: 'PUT', body: { timeZone: tz } });
     toast(`Quests now follow your local time (${tz.replaceAll('_', ' ')})`);
     await refreshDashboard();
   } catch { /* changed recently or unknown zone: keep the old one */ }
@@ -403,6 +409,12 @@ function renderDashboard() {
   $('#dash-date').textContent = `${new Date().toLocaleDateString('en-GB', { weekday: 'long' })} · Quest day ${dayNum}`;
   $('#dash-greeting').textContent = `${hour < 12 ? 'Morning' : hour < 18 ? 'Afternoon' : 'Evening'}, ${user.name}.`;
   $('#dash-streak').textContent = `${user.streak}-day streak`;
+  const week = user.week ?? { goal: 3, days: [] };
+  $('#dash-week-text').textContent = `${Math.min(week.days.length, week.goal)}/${week.goal} days this week`;
+  $('#dash-week').classList.toggle('goal-met', week.days.length >= week.goal);
+  const freezes = user.streakFreezes ?? 0;
+  $('#dash-freezes').hidden = freezes === 0;
+  $('#dash-freezes-text').textContent = freezes === 1 ? '1 freeze' : `${freezes} freezes`;
   $('#dash-xp').textContent = `${user.xp.toLocaleString('en-US')} XP`;
 
   // level ring
@@ -425,13 +437,18 @@ function renderDashboard() {
     $('#promo-title').textContent = next === 'explorer' ? '3 quests a day and rerolls' : 'Group quests and seasonal packs';
   }
 
-  renderDrop();
+  const wx = state.today.context?.weather;
+  $('#drop-weather').hidden = !wx;
+  if (wx) $('#drop-weather').textContent = wx.label;
+
+  renderDrop(plan);
   renderDeck(plan);
   renderBadges();
+  renderGroups();
   renderLog();
 }
 
-function renderDrop() {
+function renderDrop(plan) {
   const stage = $('#drop-stage');
   const q = state.today.quests.find((x) => x.id === state.featuredId);
   const allDone = state.today.quests.length > 0 && state.today.quests.every((x) => x.completed);
@@ -455,12 +472,14 @@ function renderDrop() {
     actions = el('div', { class: 'qc-actions' },
       el('button', { type: 'button', class: 'btn btn-lime btn3d', text: 'Accept quest', onclick: () => { const a = accepted(); a.add(q.id); setAccepted(a); renderDashboard(); } }),
       el('button', { type: 'button', class: 'btn btn-white btn3d', disabled: left === 0, onclick: reroll, title: left === 0 ? 'Explorer and Legend passes include rerolls' : null },
-        icon('i-reroll'), 'Reroll', el('span', { class: 'count-tag', text: String(left) })));
+        icon('i-reroll'), 'Reroll', el('span', { class: 'count-tag', text: String(left) })),
+      inviteButton(q, plan));
   } else if (status === 'active') {
     const note = el('textarea', { class: 'qc-note', id: 'qc-note', rows: '2', maxlength: '500', placeholder: 'How did it go? (optional, shows in your quest log)', 'aria-label': 'Note about this quest' });
     const picker = photoPicker();
     actions = el('div', { class: 'qc-actions qc-actions-col' }, note, picker.node,
-      el('button', { type: 'button', class: 'btn btn-ink btn3d', onclick: (e) => complete(q, e.currentTarget, note.value, picker.file()) }, icon('i-check'), 'I did it, mark complete'));
+      el('button', { type: 'button', class: 'btn btn-ink btn3d', onclick: (e) => complete(q, e.currentTarget, note.value, picker.file()) }, icon('i-check'), 'I did it, mark complete'),
+      inviteButton(q, plan));
   } else {
     const entry = state.history.find((h) => h.questId === q.id && h.day === state.today.day);
     actions = el('div', { class: 'qc-actions-col' },
@@ -469,7 +488,8 @@ function renderDrop() {
         el('div', {}, el('strong', { text: `+${q.xp} XP earned` }), el('span', { text: allDone ? 'All done for today. See you at the next drop.' : 'Nice. Pick your next quest from the deck below.' }))),
       entry?.photo
         ? el('a', { class: 'done-photo', href: entry.photo.full, target: '_blank', rel: 'noopener' }, el('img', { src: entry.photo.thumb, alt: `Your photo for ${q.title}` }))
-        : addPhotoLater(q));
+        : addPhotoLater(q),
+      el('button', { type: 'button', class: 'btn btn-white btn-sm btn3d qc-group-btn', onclick: () => openShareCard(q, entry) }, icon('i-share'), 'Share my quest card'));
   }
 
   const card = el('article', { class: 'quest-card pop' },
@@ -480,6 +500,7 @@ function renderDrop() {
       el('p', { text: q.description }),
       el('div', { class: 'chips' }, el('span', { class: 'chip', text: fmtMin(q.minutes) }), el('span', { class: 'chip', text: COST[q.budget] }), el('span', { class: 'chip', text: WHO[q.social] }), el('span', { class: 'chip xp', text: `+${q.xp} XP` })),
       q.reasons?.length && !q.completed ? el('div', { class: 'qc-why' }, ...q.reasons.map((r) => el('span', { text: r }))) : null,
+      feedbackRow(q),
       actions));
 
   const front = el('button', { type: 'button', class: 'flip-front', 'aria-label': 'Reveal today\'s quest', onclick: () => { storage.set(revealedKey, '1'); flip.classList.add('revealed'); flip.querySelector('.flip-back')?.removeAttribute('inert'); } },
@@ -488,6 +509,170 @@ function renderDrop() {
   const back = el('div', { class: 'flip-face flip-back', inert: !revealed }, card);
   const flip = el('div', { class: `flip${revealed ? ' revealed' : ''}` }, front, back);
   stage.replaceChildren(flip);
+}
+
+// ---------- feedback ----------
+function feedbackRow(q) {
+  const fb = q.feedback;
+  const reasons = state.meta.feedbackReasons ?? {};
+  const open = fb?.vote === -1 && state.reasonsOpen === q.id;
+  const vote = (v) => sendFeedback(q, fb?.vote === v ? 0 : v, v === -1 ? fb?.reasons ?? [] : []);
+  const row = el('div', { class: 'qc-feedback' },
+    el('span', { text: fb?.vote === 1 ? 'Glad you like it. More like this.' : fb?.vote === -1 ? 'Got it. Fewer like this.' : 'Into this one?' }),
+    el('button', { type: 'button', class: 'vote up', 'aria-pressed': String(fb?.vote === 1), 'aria-label': 'More quests like this', onclick: () => vote(1) }, icon('i-up')),
+    el('button', { type: 'button', class: 'vote down', 'aria-pressed': String(fb?.vote === -1), 'aria-label': 'Fewer quests like this', onclick: () => { state.reasonsOpen = q.id; vote(-1); } }, icon('i-down')));
+  if (open) {
+    // "Too pricey" makes no sense for a free quest.
+    const shown = Object.entries(reasons).filter(([id]) => id !== 'too-pricey' || q.budget > 0);
+    row.append(el('div', { class: 'reason-row', role: 'group', 'aria-label': 'Why not?' }, ...shown.map(([id, label]) => {
+      const on = fb.reasons.includes(id);
+      return el('button', {
+        type: 'button', class: 'reason', 'aria-pressed': String(on), text: label,
+        onclick: () => sendFeedback(q, -1, on ? fb.reasons.filter((r) => r !== id) : [...fb.reasons, id]),
+      });
+    })));
+  }
+  return row;
+}
+
+async function sendFeedback(q, vote, reasons) {
+  try {
+    const r = await api(me(`/quests/${encodeURIComponent(q.id)}/feedback`), { method: 'PUT', body: vote === -1 ? { vote, reasons } : { vote } });
+    for (const x of state.today.quests) if (x.id === q.id) x.feedback = r.feedback;
+    if (vote !== -1) state.reasonsOpen = null;
+    renderDrop(state.plans.find((p) => p.id === state.user.plan) ?? state.plans[0]);
+  } catch (e) { toast(e.message); }
+}
+
+// ---------- group quests ----------
+function inviteButton(q, plan) {
+  if (q.social === 'solo' || q.completed) return null;
+  if (!plan.groupQuests) return null;
+  return el('button', { type: 'button', class: 'btn btn-white btn-sm btn3d qc-group-btn', onclick: () => startGroup(q) }, icon('i-people'), 'Invite friends');
+}
+
+async function startGroup(q) {
+  try {
+    const g = await api(me(`/quests/${encodeURIComponent(q.id)}/group`), { method: 'POST' });
+    showInvite(g);
+    state.groups = await api(me('/groups')).catch(() => state.groups);
+    renderGroups();
+  } catch (e) { toast(e.message); }
+}
+
+function showInvite(g) {
+  $('#invite-note').textContent = `Send this link to up to ${g.max - 1} friends. They join "${g.quest.title}" with you, even on a free pass, and get +${g.bonusXp} bonus XP for doing it. The link works until ${fmtDay(g.openUntil)}.`;
+  $('#invite-link').value = g.inviteUrl;
+  $('#invite-share').onclick = () => shareLink(g.inviteUrl, `Quest with me: ${g.quest.title}`);
+  $('#invite').showModal();
+  $('#invite-link').select();
+}
+
+async function shareLink(url, text) {
+  if (navigator.share) {
+    try { await navigator.share({ title: 'Questival', text, url }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  try {
+    await navigator.clipboard.writeText(url);
+    toast('Link copied');
+  } catch { toast('Copy the link from the box'); }
+}
+
+const fmtDay = (d) => new Date(`${d}T00:00:00Z`).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'short', timeZone: 'UTC' });
+
+function renderGroups() {
+  const groups = state.groups ?? [];
+  $('#groups').hidden = groups.length === 0;
+  $('#groups-note').textContent = groups.length ? `${groups.length} active` : '';
+  $('#group-list').replaceChildren(...groups.map((g) => {
+    const mine = g.members?.find((m) => m.you);
+    const canFinish = g.open && mine && !mine.done;
+    return el('li', { class: 'group-item' },
+      el('span', { class: 'log-icon', vars: { '--cat': cat(g.quest?.category).color } }, icon(`c-${g.quest?.category ?? 'social'}`)),
+      el('span', { class: 'g-title' },
+        el('span', { text: g.quest?.title ?? 'Group quest' }),
+        el('span', { class: 'g-sub', text: `${g.isOwner ? 'You host' : `Hosted by ${g.ownerName}`} · ${g.open ? `open until ${fmtDay(g.openUntil)}` : 'ended'}` }),
+        el('span', { class: 'g-members' }, ...(g.members ?? []).map((m) => el('span', { class: `g-member${m.done ? ' done' : ''}`, text: `${m.you ? 'You' : m.name}${m.done ? ' ✓' : ''}` })))),
+      el('span', { class: 'g-actions' },
+        canFinish ? el('button', { type: 'button', class: 'btn btn-ink btn-sm btn3d', text: 'Mark complete', onclick: (e) => completeGroup(g, e.currentTarget) }) : null,
+        g.open ? el('button', { type: 'button', class: 'btn btn-white btn-sm btn3d', text: 'Invite', onclick: () => showInvite(g) }) : null));
+  }));
+}
+
+async function completeGroup(g, btn) {
+  btn.disabled = true;
+  try {
+    const r = await api(`/groups/${encodeURIComponent(g.code)}/complete`, { method: 'POST', body: {} });
+    toast(r.xpEarned ? `Group quest complete. +${r.xpEarned} XP` : 'Already completed');
+    rewardToasts(r);
+    await refreshDashboard();
+  } catch (e) {
+    btn.disabled = false;
+    toast(e.message);
+  }
+}
+
+// Opened from an invite link (?join=CODE).
+async function openJoin(code) {
+  let g;
+  try { g = await api(`/groups/${encodeURIComponent(code)}`); } catch (e) { toast(e.message); return; }
+  const q = g.quest;
+  $('#join-kicker').textContent = `${g.ownerName.toUpperCase()} INVITED YOU`;
+  $('#join-title').textContent = q?.title ?? 'A group quest';
+  $('#join-desc').textContent = q?.description ?? '';
+  $('#join-chips').replaceChildren(...(q ? [fmtMin(q.minutes), COST[q.budget], `+${q.xp + g.bonusXp} XP together`].map((t) => el('span', { class: 'chip', text: t })) : []));
+  $('#join-who').textContent = g.members
+    ? `In this quest: ${g.members.map((m) => (m.you ? 'you' : m.name)).join(', ')}.`
+    : `${g.size} of ${g.max} places taken. Open until ${fmtDay(g.openUntil)}.`;
+  $('#join-error').textContent = '';
+  const go = $('#join-go');
+  const cancel = $('#join-cancel');
+  go.disabled = false;
+  cancel.textContent = 'Not now';
+  cancel.onclick = () => { storage.set(PENDING_JOIN, null); $('#join').close(); };
+  if (!g.open) {
+    go.textContent = 'This quest has ended';
+    go.disabled = true;
+    go.onclick = null;
+  } else if (g.isMember) {
+    go.textContent = 'Open my quests';
+    go.onclick = () => { $('#join').close(); openDashboard(); };
+  } else if (!state.user) {
+    storage.set(PENDING_JOIN, code);
+    go.textContent = 'Get a free pass to join';
+    go.onclick = () => { $('#join').close(); goQuiz(); };
+    cancel.textContent = 'I have a pass: sign in';
+    cancel.onclick = () => { $('#join').close(); openSignin(); };
+  } else {
+    go.textContent = 'Join the quest';
+    go.onclick = async () => {
+      go.disabled = true;
+      try {
+        await api(`/groups/${encodeURIComponent(code)}/join`, { method: 'POST' });
+        storage.set(PENDING_JOIN, null);
+        $('#join').close();
+        toast(`You're in. Do it, then mark it complete under Group quests.`);
+        await openDashboard();
+        $('#groups').scrollIntoView({ behavior: 'smooth' });
+      } catch (e) {
+        go.disabled = false;
+        $('#join-error').textContent = e.message;
+      }
+    };
+  }
+  $('#join').showModal();
+}
+
+function resumePendingJoin() {
+  const code = storage.get(PENDING_JOIN);
+  if (code && state.user) openJoin(code);
+}
+
+function rewardToasts(r) {
+  const extra = [];
+  if (r.usedFreezes) extra.push(`A streak freeze saved your ${r.user.streak - 1}-day streak`);
+  if (r.goalReached) extra.push('Weekly goal hit: you banked a streak freeze');
+  if (extra.length) setTimeout(() => toast(extra.join('. ')), 2900);
 }
 
 function dieArt() {
@@ -548,7 +733,7 @@ function renderLog() {
   $('#log-note').textContent = rows.length ? `${rows.length} completed` : '';
   $('#log-list').replaceChildren(...(rows.length ? rows.map((r) => el('li', { class: 'log-item' },
     el('span', { class: 'log-icon', vars: { '--cat': cat(r.quest?.category).color } }, icon(`c-${r.quest?.category ?? 'urban'}`)),
-    el('span', { class: 'log-title' }, el('span', { text: r.quest?.title ?? 'Retired quest' }), r.note ? el('span', { class: 'log-note', text: r.note }) : null),
+    el('span', { class: 'log-title' }, el('span', { text: r.quest?.title ?? 'Retired quest' }), r.group ? el('span', { class: 'log-note', text: 'Group quest' }) : null, r.note ? el('span', { class: 'log-note', text: r.note }) : null),
     r.photo ? el('a', { class: 'log-photo', href: r.photo.full, target: '_blank', rel: 'noopener', 'aria-label': 'Open photo' }, el('img', { src: r.photo.thumb, alt: '', loading: 'lazy' })) : null,
     el('span', { class: 'log-date', text: new Date(`${r.day}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' }) }),
     el('span', { class: 'log-xp', text: r.quest ? `+${r.quest.xp}` : '' })))
@@ -573,7 +758,7 @@ function tick() {
 
 async function reroll() {
   try {
-    state.today = await api(`/users/${state.user.id}/quests/reroll`, { method: 'POST' });
+    state.today = await api(me('/quests/reroll'), { method: 'POST' });
     state.featuredId = state.today.quests.find((q) => !q.completed)?.id ?? null;
     renderDashboard();
     toast('Rolled a fresh quest');
@@ -622,7 +807,7 @@ function photoPicker() {
 async function uploadPhoto(questId, file) {
   const form = new FormData();
   form.append('photo', file, file.name || 'photo.jpg');
-  const res = await fetch(`/api/users/${state.user.id}/quests/${encodeURIComponent(questId)}/photo`, { method: 'POST', body: form });
+  const res = await fetch(`/api${me(`/quests/${encodeURIComponent(questId)}/photo`)}`, { method: 'POST', body: form });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Photo upload failed (${res.status})`);
   return data;
@@ -647,9 +832,10 @@ function addPhotoLater(q) {
 async function complete(q, btn, note = '', photo = null) {
   btn.disabled = true;
   try {
-    const r = await api(`/users/${state.user.id}/quests/${q.id}/complete`, { method: 'POST', body: note.trim() ? { note: note.trim() } : {} });
+    const r = await api(me(`/quests/${q.id}/complete`), { method: 'POST', body: note.trim() ? { note: note.trim() } : {} });
     const a = accepted(); a.delete(q.id); setAccepted(a);
     toast(r.xpEarned ? `Quest complete. +${r.xpEarned} XP` : 'Already completed');
+    rewardToasts(r);
     // The quest counts even if the photo fails; it can be added again after.
     if (photo) {
       try { await uploadPhoto(q.id, photo); } catch (e) { toast(`Quest saved, but the photo failed: ${e.message}`); }
@@ -664,6 +850,227 @@ async function complete(q, btn, note = '', photo = null) {
   }
 }
 
+// ---------- shareable quest card ----------
+// Drawn on a canvas in the browser: nothing is uploaded or made public.
+async function drawCard(q, entry) {
+  const W = 1080;
+  const H = 1350;
+  const c = document.createElement('canvas');
+  c.width = W;
+  c.height = H;
+  const g = c.getContext('2d');
+  const look = cat(q.category);
+  const display = '"Bricolage Grotesque", system-ui, sans-serif';
+  await Promise.all([document.fonts.load(`800 80px ${display}`), document.fonts.load('600 36px Inter')]).catch(() => {});
+
+  const round = (x, y, w, h, r) => { g.beginPath(); g.roundRect(x, y, w, h, r); };
+  g.fillStyle = '#16112B';
+  g.fillRect(0, 0, W, H);
+  // dotted ground
+  g.fillStyle = 'rgba(255,255,255,.08)';
+  for (let y = 12; y < H; y += 36) for (let x = 12; x < W; x += 36) { g.beginPath(); g.arc(x, y, 3, 0, Math.PI * 2); g.fill(); }
+
+  // card
+  const cx = 70; const cy = 150; const cw = W - 140; const ch = H - 330;
+  g.fillStyle = look.color;
+  round(cx + 18, cy + 22, cw, ch, 48); g.fill();
+  g.fillStyle = '#FFFFFF';
+  g.strokeStyle = '#16112B';
+  g.lineWidth = 8;
+  round(cx, cy, cw, ch, 48); g.fill(); g.stroke();
+
+  // photo or colour block
+  const px = cx + 36; const py = cy + 36; const pw = cw - 72; const ph = 520;
+  g.save();
+  round(px, py, pw, ph, 32); g.clip();
+  g.fillStyle = look.color;
+  g.fillRect(px, py, pw, ph);
+  if (entry?.photo) {
+    try {
+      const img = new Image();
+      img.src = entry.photo.full;
+      await img.decode();
+      const s = Math.max(pw / img.naturalWidth, ph / img.naturalHeight);
+      const w = img.naturalWidth * s; const h = img.naturalHeight * s;
+      g.drawImage(img, px + (pw - w) / 2, py + (ph - h) / 2, w, h);
+    } catch { /* keep the colour block */ }
+  } else {
+    g.fillStyle = 'rgba(22,17,43,.14)';
+    for (let y = py + 14; y < py + ph; y += 30) for (let x = px + 14; x < px + pw; x += 30) { g.beginPath(); g.arc(x, y, 3.5, 0, Math.PI * 2); g.fill(); }
+    g.fillStyle = '#16112B';
+    g.font = `800 120px ${display}`;
+    g.textAlign = 'center';
+    g.fillText('✦', px + pw / 2, py + ph / 2 + 40);
+    g.textAlign = 'left';
+  }
+  g.restore();
+  g.lineWidth = 6;
+  round(px, py, pw, ph, 32); g.stroke();
+
+  // category pill
+  g.font = `800 30px ${display}`;
+  const label = look.label.toUpperCase();
+  const lw = g.measureText(label).width + 48;
+  g.fillStyle = '#FFFFFF';
+  round(px + 24, py + 24, lw, 56, 28); g.fill(); g.lineWidth = 5; g.stroke();
+  g.fillStyle = '#16112B';
+  g.fillText(label, px + 48, py + 63);
+
+  // title, wrapped to three lines
+  g.font = `800 64px ${display}`;
+  const words = q.title.split(' ');
+  const lines = [];
+  let line = '';
+  for (const w of words) {
+    const test = line ? `${line} ${w}` : w;
+    if (g.measureText(test).width > pw && line) { lines.push(line); line = w; } else line = test;
+  }
+  lines.push(line);
+  if (lines.length > 3) { lines.length = 3; lines[2] = `${lines[2].replace(/\s+\S*$/, '')}…`; }
+  lines.forEach((l, i) => g.fillText(l, px, py + ph + 96 + i * 72));
+
+  // stats
+  const sy = cy + ch - 110;
+  const chip = (x, text, bg) => {
+    g.font = `800 40px ${display}`;
+    const w = g.measureText(text).width + 56;
+    g.fillStyle = bg;
+    round(x, sy, w, 76, 38); g.fill(); g.lineWidth = 5; g.stroke();
+    g.fillStyle = '#16112B';
+    g.fillText(text, x + 28, sy + 52);
+    return x + w + 18;
+  };
+  let x = chip(px, `+${q.xp} XP`, '#C6FF3D');
+  x = chip(x, `${state.user.streak}-day streak`, '#FFB3CF');
+  chip(x, `LVL ${levelOf(state.user.xp)}`, '#8BE8FF');
+
+  // header and footer
+  g.fillStyle = '#C6FF3D';
+  g.font = `800 52px ${display}`;
+  g.fillText('Questival', 70, 100);
+  g.fillStyle = '#CFC8EA';
+  g.font = '600 32px Inter, system-ui, sans-serif';
+  g.textAlign = 'right';
+  g.fillText(new Date(`${entry?.day ?? state.today.day}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }), W - 70, 98);
+  g.textAlign = 'left';
+  g.fillStyle = '#FFFFFF';
+  g.font = `800 44px ${display}`;
+  g.fillText(`${state.user.name} did a side quest.`, 70, H - 82);
+  return c;
+}
+
+async function openShareCard(q, entry) {
+  let canvas;
+  try { canvas = await drawCard(q, entry); } catch { return toast('Could not draw the card'); }
+  const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
+  const url = URL.createObjectURL(blob);
+  const file = new File([blob], 'questival-card.png', { type: 'image/png' });
+  $('#share-img').src = url;
+  $('#share-download').href = url;
+  const canShare = navigator.canShare?.({ files: [file] });
+  $('#share-go').hidden = !canShare;
+  $('#share-go').onclick = async () => {
+    try { await navigator.share({ files: [file], title: q.title, text: `I did a side quest: ${q.title}` }); } catch { /* cancelled */ }
+  };
+  $('#share-close').onclick = () => { $('#share').close(); URL.revokeObjectURL(url); };
+  $('#share').showModal();
+}
+
+// ---------- settings: weekly goal, reminders, weather ----------
+const pushSupported = () => Boolean(state.meta?.push) && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+
+function openSettings() {
+  renderSettings();
+  $('#settings').showModal();
+}
+
+function renderSettings() {
+  const u = state.user;
+  const goal = u.weeklyGoal ?? 3;
+  $('#set-goal').replaceChildren(...[1, 2, 3, 4, 5, 6, 7].map((n) => el('button', {
+    type: 'button', 'aria-pressed': String(n === goal), text: String(n), 'aria-label': `${n} day${n > 1 ? 's' : ''} a week`,
+    onclick: () => saveSettings({ weeklyGoal: n }),
+  })));
+  const nudge = u.nudge ?? {};
+  const emailBox = $('#set-nudge-email');
+  emailBox.checked = Boolean(nudge.email);
+  emailBox.disabled = !u.email;
+  $('#set-nudge-push-row').hidden = !pushSupported();
+  $('#set-nudge-push').checked = Boolean(nudge.push);
+  const hour = $('#set-nudge-hour');
+  if (!hour.options.length) {
+    for (let h = 5; h <= 22; h++) hour.append(el('option', { value: String(h), text: new Date(Date.UTC(2000, 0, 1, h)).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }) }));
+  }
+  hour.value = String(nudge.hour ?? 8);
+  $('#set-nudge-note').textContent = !u.email ? 'Email reminders need an email address on your pass.'
+    : state.meta.email === false ? 'Email isn\'t set up on this server yet, so email reminders may not arrive.' : '';
+  $('#set-wx').textContent = u.location ? 'Stop using my location' : 'Use my location';
+  $('#set-wx-note').textContent = u.location
+    ? 'Using the weather near you to pick quests. Only a rough location (about 10 km) is stored.'
+    : 'Share a rough location (about 10 km) and rainy days get indoor quests. Your exact position is never stored.';
+}
+
+async function saveSettings(body, { refresh = false } = {}) {
+  try {
+    state.user = await api(me('/settings'), { method: 'PUT', body });
+    renderSettings();
+    if (refresh) await refreshDashboard();
+    else renderDashboard();
+  } catch (e) {
+    toast(e.message);
+    renderSettings();
+  }
+}
+
+function toggleWeather() {
+  if (state.user.location) return saveSettings({ location: null }, { refresh: true });
+  if (!navigator.geolocation) return toast('This browser can\'t share a location');
+  const btn = $('#set-wx');
+  btn.disabled = true;
+  navigator.geolocation.getCurrentPosition(async (pos) => {
+    // Rounded here too, so the precise position never leaves the device.
+    const r = (v) => Math.round(v * 10) / 10;
+    await saveSettings({ location: { lat: r(pos.coords.latitude), lon: r(pos.coords.longitude) } }, { refresh: true });
+    btn.disabled = false;
+    toast(state.today.context?.weather ? `Weather on: ${state.today.context.weather.label}` : 'Location saved');
+  }, () => {
+    btn.disabled = false;
+    toast('Location not shared');
+  }, { enableHighAccuracy: false, maximumAge: 3_600_000, timeout: 15_000 });
+}
+
+function vapidKey(base64) {
+  const pad = '='.repeat((4 - (base64.length % 4)) % 4);
+  const raw = atob((base64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, (ch) => ch.charCodeAt(0));
+}
+
+async function togglePush(on) {
+  const box = $('#set-nudge-push');
+  box.disabled = true;
+  try {
+    const reg = await navigator.serviceWorker.register('/sw.js');
+    if (on) {
+      if ((await Notification.requestPermission()) !== 'granted') throw new Error('Notifications are blocked for this site in your browser settings');
+      const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKey(state.meta.push) });
+      await api(me('/push'), { method: 'POST', body: sub.toJSON() });
+      await saveSettings({ nudge: { push: true } });
+    } else {
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        await api(me('/push'), { method: 'DELETE', body: { endpoint: sub.endpoint } }).catch(() => {});
+        await sub.unsubscribe();
+      }
+      await saveSettings({ nudge: { push: false } });
+    }
+  } catch (e) {
+    toast(e.message);
+    box.checked = !on;
+  } finally {
+    box.disabled = false;
+  }
+}
+
 function openPlans() {
   const box = $('#plans-dialog-list');
   const render = () => box.replaceChildren(...state.plans.map((p) => el('button', {
@@ -671,7 +1078,7 @@ function openPlans() {
     onclick: async () => {
       if (p.id === state.user.plan) return;
       try {
-        state.user = await api(`/users/${state.user.id}/plan`, { method: 'PUT', body: { plan: p.id } });
+        state.user = await api(me('/plan'), { method: 'PUT', body: { plan: p.id } });
         toast(`You're on ${p.name} now`);
         render();
         await refreshDashboard();
@@ -683,11 +1090,53 @@ function openPlans() {
   $('#plans-dialog').showModal();
 }
 
-function signOut() {
-  storage.set(STORE, null);
+// =====================================================================
+// SIGN-IN
+// =====================================================================
+function setSignedIn(on) {
+  $('#nav-login').hidden = !on;
+  $('#nav-signin').hidden = on;
+}
+
+function signedOut(message) {
   state.user = null;
-  $('#nav-login').hidden = true;
+  setSignedIn(false);
   show('home');
+  if (message) toast(message);
+}
+
+async function signOut() {
+  try { await api('/auth/logout', { method: 'POST' }); } catch { /* the cookie expires anyway */ }
+  signedOut('Signed out');
+}
+
+function openSignin(email = '') {
+  $('#signin-form').reset();
+  $('#signin-email').value = email;
+  $('#signin-ask').hidden = false;
+  $('#signin-sent').hidden = true;
+  $('#signin-submit').hidden = false;
+  $('#signin-error').textContent = '';
+  $('#signin').showModal();
+  $('#signin-email').focus();
+}
+
+async function submitSignin(e) {
+  e.preventDefault();
+  const f = e.target;
+  if (!f.reportValidity()) return;
+  const btn = $('#signin-submit');
+  btn.disabled = true;
+  try {
+    await api('/auth/link', { method: 'POST', body: { email: f.elements.email.value.trim() } });
+    $('#signin-ask').hidden = true;
+    $('#signin-sent').hidden = false;
+    btn.hidden = true;
+  } catch (err) {
+    $('#signin-error').textContent = err.status === 429 ? 'Too many tries. Wait a few minutes and try again.' : err.message;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 // =====================================================================
@@ -703,11 +1152,23 @@ function wire() {
     else if (where === 'home') show('home');
   });
   $('#nav-login').addEventListener('click', openDashboard);
+  $('#nav-signin').addEventListener('click', () => openSignin());
+  $('#signin-form').addEventListener('submit', submitSignin);
+  $('#signin-cancel').addEventListener('click', () => $('#signin').close());
+  $('#signup-to-signin').addEventListener('click', () => { const email = $('#signup-email').value.trim(); $('#signup').close(); openSignin(email); });
+  for (const b of ['#side-settings', '#tab-settings', '#dash-week']) $(b).addEventListener('click', openSettings);
+  $('#settings-close').addEventListener('click', () => $('#settings').close());
+  $('#set-nudge-email').addEventListener('change', (e) => saveSettings({ nudge: { email: e.target.checked } }));
+  $('#set-nudge-push').addEventListener('change', (e) => togglePush(e.target.checked));
+  $('#set-nudge-hour').addEventListener('change', (e) => saveSettings({ nudge: { hour: Number(e.target.value) } }));
+  $('#set-wx').addEventListener('click', toggleWeather);
+  $('#invite-close').addEventListener('click', () => $('#invite').close());
   $('#quiz-exit').addEventListener('click', () => (state.user ? openDashboard() : show('home')));
   $('#quiz-submit').addEventListener('click', submitQuiz);
   $('#q-social').addEventListener('input', (e) => { state.quiz.social = Number(e.target.value); state.quiz.touched.add('social'); renderQuiz(); });
   $('#signup-form').addEventListener('submit', submitSignup);
   $('#signup-cancel').addEventListener('click', () => $('#signup').close());
+  $('#signup').addEventListener('close', () => { $('#signup-to-signin').hidden = true; });
   $('#plans-dialog-close').addEventListener('click', () => $('#plans-dialog').close());
   $('#addon-cta').addEventListener('click', () => (state.user ? goQuiz({ editing: true, delivery: 'app+letters' }) : goQuiz({ delivery: 'app+letters' })));
   for (const b of ['#side-profile', '#tab-profile']) $(b).addEventListener('click', () => goQuiz({ editing: true }));
@@ -730,15 +1191,27 @@ async function init() {
   renderPricing();
   renderHero();
 
-  const id = storage.get(STORE);
-  if (id) {
+  // Links from emails and invites: ?login=TOKEN, ?join=CODE. Strip them from
+  // the address bar right away so they don't end up in history or shares.
+  const params = new URLSearchParams(location.search);
+  const login = params.get('login');
+  const join = params.get('join');
+  if (location.search) history.replaceState(null, '', location.pathname + location.hash);
+
+  if (login) {
     try {
-      state.user = await api(`/users/${id}`);
-      $('#nav-login').hidden = false;
-      return openDashboard();
-    } catch { storage.set(STORE, null); }
+      state.user = await api('/auth/verify', { method: 'POST', body: { token: login } });
+      toast(`Signed in. Welcome back, ${state.user.name}.`);
+    } catch (e) { toast(e.message); }
   }
-  show('home');
+  if (!state.user) {
+    try { const u = await api('/auth/me'); if (u?.id) state.user = u; } catch { /* offline */ }
+  }
+  setSignedIn(Boolean(state.user));
+  if (state.user) await openDashboard();
+  else show('home');
+  if (join) openJoin(join);
+  else resumePendingJoin();
 }
 
 init().catch(() => toast('Could not reach the server. Check your connection and reload.'));
