@@ -112,7 +112,7 @@ test('counts invited sign-ups and completions, without the owner', async () => {
   const owner = await signInByLink(ownerEmail);
   const before = (await stats(owner)).json();
 
-  const host = await signUp({ plan: 'legend' });
+  const host = await signUp({ plan: 'explorer' });
   const { quests } = (await app.inject({ url: `/api/users/${host.user.id}/quests/today`, headers: { cookie: host.cookie } })).json();
   const quest = quests.find((q) => q.social !== 'solo');
   const group = (await app.inject({ method: 'POST', url: `/api/users/${host.user.id}/quests/${quest.id}/group`, headers: { cookie: host.cookie } })).json();

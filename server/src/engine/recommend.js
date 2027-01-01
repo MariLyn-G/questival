@@ -18,18 +18,17 @@ export const TRAITS = {
 };
 
 export const PLANS = {
-  free: { id: 'free', name: 'Wanderer', priceMonthly: 0, questsPerDay: 1, rerollsPerDay: 0, streakProtection: false, groupQuests: false, earlySeasonal: false },
-  explorer: { id: 'explorer', name: 'Explorer', priceMonthly: 4.99, questsPerDay: 3, rerollsPerDay: 3, streakProtection: true, groupQuests: false, earlySeasonal: false },
-  legend: { id: 'legend', name: 'Legend', priceMonthly: 9.99, questsPerDay: 5, rerollsPerDay: 10, streakProtection: true, groupQuests: true, earlySeasonal: true },
+  free: { id: 'free', name: 'Wanderer', priceMonthly: 0, priceYearly: 0, questsPerDay: 1, rerollsPerDay: 0, streakProtection: false, groupQuests: false, earlySeasonal: false, together: false },
+  // The prices are only shown; what people pay is set in Stripe (README, Payments).
+  // `together` is for things friends keep up over time: ongoing groups, shared streaks, albums.
+  explorer: { id: 'explorer', name: 'Explorer', priceMonthly: 4.99, priceYearly: 35, questsPerDay: 3, rerollsPerDay: 3, streakProtection: true, groupQuests: true, earlySeasonal: true, together: true },
 };
 
-// Quest Post: printed quest cards mailed monthly, an add-on to any plan.
-// $3.99/month including shipping. Mail fulfilment is not built yet.
-export const ADDONS = {
-  questPost: { id: 'questPost', name: 'Quest Post', priceMonthly: 3.99, cardsPerMonth: 4 },
-};
+// Legend was a second paid plan. Explorer took over its features.
+export const currentPlanId = (id) => (id === 'legend' ? 'explorer' : id);
 
-// How quests reach the user: in the app, by mail, or both.
+// How quests reach the user. Only 'app' is offered: Quest Post (printed cards
+// by mail) is on hold. The others stay valid for profiles that picked them.
 export const DELIVERY = ['app', 'app+letters', 'letters'];
 
 export const DEFAULT_PREFERENCES = Object.freeze({
@@ -169,7 +168,7 @@ export function recommend(prefs, { seed = 'anon', count = 3, exclude = new Set()
   const scored = [];
   for (const quest of QUESTS) {
     if (exclude.has(quest.id) || excludedTemplates.has(quest.template)) continue;
-    // Seasonal quests only show in their season (Legend: a week early).
+    // Seasonal quests only show in their season (Explorer: a week early).
     const seasonal = seasonalReason(quest, season);
     if (seasonal === false) continue;
     // A quest the user voted down never comes back.
@@ -461,6 +460,6 @@ function seasonalReason(quest, season) {
   if (!quest.seasons) return undefined;
   if (!season) return false;
   if (quest.seasons.includes(season.name)) return `In season: ${season.name}`;
-  if (season.early && quest.seasons.includes(season.early)) return `Legend early access: ${season.early}`;
+  if (season.early && quest.seasons.includes(season.early)) return `Explorer early access: ${season.early}`;
   return false;
 }

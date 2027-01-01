@@ -119,10 +119,13 @@ test('a thumbs down removes the quest and its reasons steer the rest', () => {
   const after = recommend(prefs, { seed: 's', count: 5, taste });
   assert.ok(!after.some((q) => q.id === target.id));
 
+  // Averaged over many seeds: removing the disliked quest shifts the jitter of
+  // every quest after it, so a single seed can go either way by luck.
   const pricey = QUESTS.find((q) => q.budget === 2);
-  const cheap = recommend(prefs, { seed: 's', count: 5, taste: buildTaste([{ questId: pricey.id, vote: -1, reasons: ['too-pricey'] }]) });
-  const avg = (list) => list.reduce((n, q) => n + q.budget, 0) / list.length;
-  assert.ok(avg(cheap) <= avg(before), 'cheaper picks after "too pricey"');
+  const tooPricey = buildTaste([{ questId: pricey.id, vote: -1, reasons: ['too-pricey'] }]);
+  const splurges = (opts) => Array.from({ length: 100 }, (_, i) => recommend(prefs, { seed: `s${i}`, count: 5, ...opts })).flat().filter((q) => q.budget === 2).length;
+  const [usual, cheaper] = [splurges({}), splurges({ taste: tooPricey })];
+  assert.ok(cheaper < usual / 2, `"too pricey" should at least halve splurges: ${usual} before, ${cheaper} after`);
 
   const liked = buildTaste([{ questId: QUESTS.find((q) => q.category === 'learning').id, vote: 1 }]);
   const withLike = recommend(normalisePreferences({ budget: 2, minutes: 1440 }), { seed: 'x', count: 5, taste: liked });
@@ -142,7 +145,7 @@ test('seasons follow the hemisphere and seasonal quests stay in season', () => {
   const winter = ids({ name: 'winter', early: null });
   assert.ok([...winter].some((id) => QUEST_BY_ID.get(id).seasons?.includes('winter')));
   assert.ok(![...winter].some((id) => QUEST_BY_ID.get(id).seasons?.includes('spring')));
-  assert.ok([...ids({ name: 'winter', early: 'spring' })].some((id) => QUEST_BY_ID.get(id).seasons?.includes('spring')), 'Legend sees spring a week early');
+  assert.ok([...ids({ name: 'winter', early: 'spring' })].some((id) => QUEST_BY_ID.get(id).seasons?.includes('spring')), 'Explorer sees spring a week early');
   assert.ok(![...ids(null)].some((id) => QUEST_BY_ID.get(id).seasons), 'no season, no seasonal quests');
 });
 
@@ -156,7 +159,7 @@ test('rain pushes outdoor quests down and the weather shows on today', async () 
   assert.ok(outdoor(rain) < outdoor(sun), `rain ${outdoor(rain)} vs sun ${outdoor(sun)}`);
 
   sky = rain;
-  const user = await subscribe({ plan: 'legend' });
+  const user = await subscribe({ plan: 'explorer' });
   const set = await call('PUT', `/api/users/${user.id}/settings`, { location: { lat: 52.5234, lon: 13.4115 } });
   assert.deepEqual(set.body.location, { lat: 52.5, lon: 13.4 }, 'only a rough location is stored');
   const t = (await call('GET', `/api/users/${user.id}/quests/today`)).body;
@@ -167,9 +170,9 @@ test('rain pushes outdoor quests down and the weather shows on today', async () 
 });
 
 // ---------- groups ----------
-test('group quests: Legend hosts, friends join by link and complete for bonus XP', async () => {
+test('group quests: Explorer hosts, friends join by link and complete for bonus XP', async () => {
   clock = new Date('2026-12-02T12:00:00Z');
-  const host = await subscribe({ plan: 'legend', preferences: { interests: ['social'], social: 'group', budget: 2, minutes: 1440 } });
+  const host = await subscribe({ plan: 'explorer', preferences: { interests: ['social'], social: 'group', budget: 2, minutes: 1440 } });
   const today = (await call('GET', `/api/users/${host.id}/quests/today`)).body;
   const quest = today.quests.find((q) => q.social !== 'solo');
   const solo = today.quests.find((q) => q.social === 'solo');
@@ -177,7 +180,7 @@ test('group quests: Legend hosts, friends join by link and complete for bonus XP
 
   const free = await subscribe();
   const freeQuest = (await call('GET', `/api/users/${free.id}/quests/today`)).body.quests[0];
-  assert.equal((await call('POST', `/api/users/${free.id}/quests/${freeQuest.id}/group`)).status, 403, 'hosting is a Legend feature');
+  assert.equal((await call('POST', `/api/users/${free.id}/quests/${freeQuest.id}/group`)).status, 403, 'hosting is an Explorer feature');
 
   const g = (await call('POST', `/api/users/${host.id}/quests/${quest.id}/group`)).body;
   const other = today.quests.find((q) => q.id !== quest.id && q.social !== 'solo');

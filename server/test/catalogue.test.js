@@ -5,7 +5,8 @@ import { buildApp } from '../src/app.js';
 import { createDb } from '../src/store/db.js';
 import { createCache } from '../src/store/cache.js';
 import { sessionInject } from './sessions.js';
-import { QUESTS } from '../src/data/quests.js';
+import { CATALOGUE, CATEGORIES, QUESTS } from '../src/data/quests.js';
+import { HOBBIES } from '../src/data/hobbies.js';
 import { dailyCapacity, normalisePreferences } from '../src/engine/recommend.js';
 
 // The answers the quiz actually offers.
@@ -41,16 +42,42 @@ test('quest ids are unique and text has no unfilled template variables', () => {
   for (const q of QUESTS) assert.doesNotMatch(`${q.title} ${q.description}`, /[{}]/, q.id);
 });
 
-test('the capacity estimate matches what a Legend user actually gets', async () => {
+test('every category has quests at every cost level, and free and paid hobbies', () => {
+  for (const c of CATEGORIES) {
+    for (const budget of [0, 1, 2]) assert.ok(CATALOGUE.some((q) => q.category === c && q.budget === budget), `no ${c} quest at budget ${budget}`);
+    assert.ok(HOBBIES.some((h) => h.category === c && h.budget === 0), `no free ${c} hobby`);
+    assert.ok(HOBBIES.some((h) => h.category === c && h.budget > 0), `no paid ${c} hobby`);
+  }
+});
+
+test('hobby ideas are complete and open to visitors without an account', async () => {
+  const app = await buildApp({ logger: false, rateLimitMax: 0, serveStatic: false, db: createDb(null), cache: createCache(null) });
+  try {
+    const res = await app.inject({ method: 'GET', url: '/api/hobbies' });
+    assert.equal(res.statusCode, 200);
+    const list = res.json();
+    assert.equal(list.length, HOBBIES.length);
+    assert.equal(new Set(list.map((h) => h.id)).size, list.length);
+    for (const h of list) {
+      assert.ok(CATEGORIES.includes(h.category), h.id);
+      assert.ok([0, 1, 2].includes(h.budget), h.id);
+      assert.ok(h.title && h.why && h.firstStep && h.hours > 0, h.id);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('the capacity estimate matches what an Explorer user actually gets', async () => {
   let clock = new Date('2026-12-02T12:00:00Z');
   const app = await buildApp({ logger: false, rateLimitMax: 0, serveStatic: false, now: () => clock, db: createDb(null), cache: createCache(null) });
   try {
     const prefs = { minutes: 15, budget: 0, setting: 'outdoor', social: 'solo' }; // the thinnest profile
     const preview = (await sessionInject(app)({ method: 'POST', url: '/api/recommendations', payload: { preferences: prefs, count: 1 } })).json();
     const estimate = preview.capacity.perDay;
-    assert.ok(estimate < 5, 'thin enough that Legend gets a warning');
+    assert.ok(estimate < 5, 'thin enough that Explorer gets a warning');
 
-    const user = (await sessionInject(app)({ method: 'POST', url: '/api/subscriptions', payload: { name: 'x', plan: 'legend', preferences: prefs } })).json();
+    const user = (await sessionInject(app)({ method: 'POST', url: '/api/subscriptions', payload: { name: 'x', plan: 'explorer', preferences: prefs } })).json();
     let total = 0;
     for (let d = 0; d < 60; d++) {
       const t = (await sessionInject(app)({ method: 'GET', url: `/api/users/${user.id}/quests/today` })).json();

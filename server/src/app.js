@@ -14,6 +14,7 @@ import { createCache } from './store/cache.js';
 import { createPhotoStore } from './store/photos.js';
 import { createMailer, createPusher } from './notify.js';
 import { createWeather } from './weather.js';
+import { createBilling } from './billing.js';
 
 const WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../web');
 
@@ -61,6 +62,7 @@ export async function buildApp({
   appUrl = process.env.APP_URL || `http://localhost:${process.env.PORT ?? 3000}`,
   cronSecret = process.env.CRON_SECRET || null,
   ownerEmail = process.env.OWNER_EMAIL || null, // who may see /stats.html
+  billing = createBilling(), // null (demo mode) unless the STRIPE_* variables are set
   secureCookies = process.env.NODE_ENV === 'production',
 } = {}) {
   const app = Fastify({
@@ -72,7 +74,7 @@ export async function buildApp({
   await db.init();
   if (cronSecret && cronSecret.length < 32) throw new Error('CRON_SECRET must be at least 32 characters');
   const service = createService({
-    db, cache, photos, mailer, pusher, appUrl, log: app.log,
+    db, cache, photos, mailer, pusher, billing, appUrl, log: app.log,
     ownerEmail,
     // Reminders only run with a CRON_SECRET, so it can sign their unsubscribe links too.
     unsubscribeSecret: cronSecret,

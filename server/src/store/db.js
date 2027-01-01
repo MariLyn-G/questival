@@ -137,6 +137,25 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 );
 CREATE INDEX IF NOT EXISTS push_subscriptions_user ON push_subscriptions (user_id);
 
+-- Payments. billing_seq numbers each look-up of the customer at Stripe and
+-- billing_applied is the last one written, so a slow look-up can't overwrite
+-- a newer one.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS stripe_customer_id text;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_status text;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_cancels_at timestamptz;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_interval text;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_seq integer NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_applied integer NOT NULL DEFAULT 0;
+-- Legend was merged into Explorer.
+UPDATE users SET plan = 'explorer' WHERE plan = 'legend';
+CREATE UNIQUE INDEX IF NOT EXISTS users_stripe_customer ON users (stripe_customer_id);
+-- Webhook events already handled. Stripe can deliver one more than once.
+CREATE TABLE IF NOT EXISTS stripe_events (
+  id         text PRIMARY KEY,
+  type       text NOT NULL,
+  handled_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- The API connects as the table owner, which bypasses row-level security.
 -- With RLS on and no policies, hosted Postgres REST APIs (e.g. Supabase's)
 -- can't read these tables with public keys.
@@ -150,6 +169,7 @@ ALTER TABLE feedback ENABLE ROW LEVEL SECURITY;
 ALTER TABLE quest_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE group_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE push_subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE stripe_events ENABLE ROW LEVEL SECURITY;
 `;
 
 // Run one statement at a time: as a single script Postgres would hold locks on
@@ -160,12 +180,15 @@ const SCHEMA_STATEMENTS = SCHEMA.split(/;\n(?! |END )/).filter((s) => s.trim());
 
 // Daily lists older than this are deleted when a new one is saved.
 const DAILY_KEEP_DAYS = 7;
+// Stripe retries a webhook for up to 3 days.
+const EVENT_KEEP_DAYS = 30;
 
 export class EmailTakenError extends Error {}
 
 const USER_DEFAULTS = {
   plan: 'free', xp: 0, streak: 0, lastCompletedDay: null, streakFreezeDay: null, timeZoneChangedAt: null,
   streakFreezes: 0, weeklyGoal: 3, goalWeek: null, nudge: {}, lastNudgeDay: null, nudgeSent: null, location: null,
+  stripeCustomerId: null, billingStatus: null, billingInterval: null, billingCancelsAt: null,
 };
 
 class MemoryDb {
@@ -181,6 +204,8 @@ class MemoryDb {
   members = new Map(); // groupId -> Map(userId -> joinedAt)
   pushSubs = new Map(); // endpoint -> { userId, endpoint, keys }
   invited = new Set(); // ids of users who signed up through a group invite
+  billingSeq = new Map(); // userId -> { next, applied }
+  stripeEvents = new Set();
 
   async init() {}
   async close() {}
@@ -251,12 +276,39 @@ class MemoryDb {
     this.emailTokens.delete(id);
     this.invited.delete(id);
     this.completions.delete(id);
+    this.billingSeq.delete(id);
     if (u.email) this.emails.delete(u.email);
     this.users.delete(id);
     return { sessions, days: dailies.map((k) => k.slice(id.length + 1)) };
   }
   async listUsersWithNudges() {
     return [...this.users.values()].filter((u) => u.nudge?.email || u.nudge?.push).map((u) => structuredClone(u));
+  }
+
+  // ---------- payments ----------
+  async getUserByStripeCustomer(customerId) {
+    for (const u of this.users.values()) if (u.stripeCustomerId === customerId) return structuredClone(u);
+    return null;
+  }
+  /** A number for one look-up at Stripe. Take it before asking. */
+  async nextBillingSeq(userId) {
+    const s = this.billingSeq.get(userId) ?? { next: 0, applied: 0 };
+    s.next++;
+    this.billingSeq.set(userId, s);
+    return s.next;
+  }
+  /** Write what look-up `seq` found, unless a later one was written already (returns null). */
+  async applyBilling(userId, seq, { plan, billingStatus, billingInterval, billingCancelsAt }) {
+    const s = this.billingSeq.get(userId);
+    if (!s || s.applied >= seq) return null;
+    s.applied = seq;
+    return this.updateUser(userId, { plan, billingStatus, billingInterval, billingCancelsAt });
+  }
+  async hasStripeEvent(id) {
+    return this.stripeEvents.has(id);
+  }
+  async addStripeEvent(id) {
+    this.stripeEvents.add(id);
   }
 
   /** Turns off email reminders and leaves the other reminder settings alone. */
@@ -465,6 +517,10 @@ const rowToUser = (r) =>
     lastNudgeDay: isoDay(r.last_nudge_day),
     nudgeSent: r.nudge_sent ?? null,
     location: r.location ?? null,
+    stripeCustomerId: r.stripe_customer_id,
+    billingStatus: r.billing_status,
+    billingInterval: r.billing_interval,
+    billingCancelsAt: r.billing_cancels_at ? r.billing_cancels_at.toISOString() : null,
     createdAt: r.created_at.toISOString(),
   };
 
@@ -518,6 +574,7 @@ class PostgresDb {
     const cols = {
       preferences: 'preferences', plan: 'plan', name: 'name', email: 'email', timeZone: 'time_zone', timeZoneChangedAt: 'time_zone_changed_at',
       weeklyGoal: 'weekly_goal', nudge: 'nudge', lastNudgeDay: 'last_nudge_day', nudgeSent: 'nudge_sent', location: 'location',
+      stripeCustomerId: 'stripe_customer_id',
     };
     const json = new Set(['nudge', 'nudgeSent', 'location', 'preferences']);
     const sets = [];
@@ -575,6 +632,32 @@ class PostgresDb {
   async disableEmailNudge(id) {
     const { rows } = await this.pool.query(`UPDATE users SET nudge = nudge || '{"email": false}' WHERE id = $1 RETURNING *`, [id]);
     return rowToUser(rows[0]) ?? null;
+  }
+
+  // ---------- payments ----------
+  async getUserByStripeCustomer(customerId) {
+    const { rows } = await this.pool.query('SELECT * FROM users WHERE stripe_customer_id = $1', [customerId]);
+    return rowToUser(rows[0]) ?? null;
+  }
+  async nextBillingSeq(userId) {
+    const { rows } = await this.pool.query('UPDATE users SET billing_seq = billing_seq + 1 WHERE id = $1 RETURNING billing_seq', [userId]);
+    return rows[0]?.billing_seq ?? null;
+  }
+  async applyBilling(userId, seq, { plan, billingStatus, billingInterval, billingCancelsAt }) {
+    const { rows } = await this.pool.query(
+      `UPDATE users SET plan = $3, billing_status = $4, billing_cancels_at = $5, billing_interval = $6, billing_applied = $2
+       WHERE id = $1 AND billing_applied < $2 RETURNING *`,
+      [userId, seq, plan, billingStatus, billingCancelsAt, billingInterval],
+    );
+    return rowToUser(rows[0]) ?? null;
+  }
+  async hasStripeEvent(id) {
+    const { rowCount } = await this.pool.query('SELECT 1 FROM stripe_events WHERE id = $1', [id]);
+    return rowCount > 0;
+  }
+  async addStripeEvent(id, type) {
+    await this.pool.query('INSERT INTO stripe_events (id, type) VALUES ($1, $2) ON CONFLICT DO NOTHING', [id, type]);
+    await this.pool.query(`DELETE FROM stripe_events WHERE handled_at < now() - interval '${EVENT_KEEP_DAYS} days'`);
   }
 
   // ---------- sign-in ----------
