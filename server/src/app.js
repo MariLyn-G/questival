@@ -72,6 +72,8 @@ export async function buildApp({
   if (cronSecret && cronSecret.length < 32) throw new Error('CRON_SECRET must be at least 32 characters');
   const service = createService({
     db, cache, photos, mailer, pusher, appUrl, log: app.log,
+    // Reminders only run with a CRON_SECRET, so it can sign their unsubscribe links too.
+    unsubscribeSecret: cronSecret,
     weather: weather === undefined ? createWeather({ cache }) : weather,
     ...(now ? { now } : {}),
   });

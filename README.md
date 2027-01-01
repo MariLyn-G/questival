@@ -66,7 +66,7 @@ npm test
 
 Without `RESEND_API_KEY`, sign-in and reminder emails are printed to the server console in development, so you can open the sign-in link from there.
 
-CI (`.github/workflows/test.yml`) runs the suite twice: in memory, and against Postgres and Redis. To do the second locally, set `DATABASE_URL` and `REDIS_URL` before `npm test`.
+CI (`.github/workflows/test.yml`) runs the suite twice: in memory, and against Postgres and Redis. To do the second locally, set `DATABASE_URL` and `REDIS_URL` before `npm test`. Test files run one at a time, because each app start runs the schema migration, and its table locks can deadlock with another file's queries on a shared database.
 
 ### Production-like stack
 
@@ -97,7 +97,7 @@ One-time setup:
    For email (sign-in links and reminders) add `RESEND_API_KEY` and `MAIL_FROM` (a sender on a domain verified in Resend; the free plan sends 100 a day). For push reminders run `npx web-push generate-vapid-keys` and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` (`mailto:you@…`). Both are optional: without them the matching options are hidden or noted in Settings.
 4. **Site:** GitHub repository secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `API_ORIGIN` (the Render URL), `EDGE_SECRET` and `CRON_SECRET`, then run **Actions → Deploy to Cloudflare**. Or from your machine: `cd cloudflare && npm install && npx wrangler secret put API_ORIGIN && npx wrangler secret put EDGE_SECRET && npx wrangler deploy`.
 
-The Worker has an hourly cron trigger (`wrangler.jsonc`). It wakes the API and calls `POST /api/cron/nudge` with `CRON_SECRET`, which sends each opted-in user one reminder a day, in the first hours after the time they picked. The Worker refuses `/api/cron/*` from browsers.
+The Worker has an hourly cron trigger (`wrangler.jsonc`). It wakes the API and calls `POST /api/cron/nudge` with `CRON_SECRET`, which sends each opted-in user one reminder a day, in the first hours after the time they picked. The Worker refuses `/api/cron/*` from browsers. The response counts deliveries: `{ checked, sent, failed }`.
 
 Render deploys are manual (`autoDeploy: false`): Render dashboard → questival-api → Manual Deploy.
 
@@ -134,6 +134,8 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | GET | `/api/groups/:code` | Invite preview; members see who's in |
 | POST | `/api/groups/:code/join`, `/api/groups/:code/complete` | Join, complete (`{ note? }`) |
 | POST, DELETE | `/api/users/:id/push` | Save or remove a web push subscription |
+| GET | `/api/unsubscribe?token=` | Page that asks before turning off reminder emails. Changes nothing |
+| POST | `/api/unsubscribe?token=` | Turn off reminder emails. No session needed, the token is signed |
 | POST | `/api/cron/nudge` | Send due reminders. Needs `x-cron-secret` |
 | PUT | `/api/users/:id/preferences` | Update preferences (re-picks today's quests) |
 | PUT | `/api/users/:id/plan` | Change plan |
@@ -193,6 +195,16 @@ Signing up starts a session. Later, `POST /api/auth/link` emails a link to `APP_
 
 Accounts made before sign-in existed were identified by an id in the browser. Those with an email sign in with a link; those without one can't be recovered.
 
+## Reminders
+
+Each opted-in user gets one reminder a day, by email, push or both, within 4 hours after the time they picked.
+
+- **Retries**: email and each push device are sent separately, so one failing doesn't stop the others. What went out is saved in `users.nudge_sent`. If anything failed, the next hourly run in the 4-hour window retries only that. The email also carries a Resend idempotency key per user and day, so a send that timed out but did arrive isn't repeated.
+- **Resend's test sender** (`onboarding@resend.dev`, used when `MAIL_FROM` is not set) delivers only to the Resend account owner. Resend refuses every other address, which shows up as `failed`. Set `MAIL_FROM` to a sender on a verified domain.
+- **Unsubscribe**: every reminder email has an unsubscribe link and the `List-Unsubscribe` and `List-Unsubscribe-Post` headers, so mail apps can show their own button (RFC 8058). Opening the link only shows a confirm page, because mail scanners open links. The button, or the mail app, sends the POST. It turns off `nudge.email` and nothing else.
+- The link's token is the user id plus an HMAC keyed with `CRON_SECRET`. It doesn't expire, but changing `CRON_SECRET` breaks the links in emails already sent.
+- On Render's free plan a one-click POST can arrive while the API is asleep. Waking takes about a minute, and a mail app may give up before that.
+
 ## Group quests and share cards
 
 A Legend user can turn any non-solo quest on today's list into a group quest and share its invite link. Anyone with the link can join, free plans included, for two days after the quest's day, up to 8 people. Members see who else is in and who has finished, and get +10 XP for completing it while the group has at least two people. A friend's group completion doesn't use their own daily quest.
@@ -205,5 +217,5 @@ Each card explains why it was picked, for example "You're into food" or "Fits yo
 
 - **Account**: changing email and deleting an account aren't built yet.
 - **Payments**: changing plan is free in demo mode. Wire up Stripe Checkout and a webhook in `service.changePlan`.
-- **Reminders**: one hourly pass over all opted-in users; batch it or move it to a queue past a few thousand. Emails need a one-click unsubscribe link (today: Settings).
+- **Reminders**: one hourly pass over all opted-in users; batch it or move it to a queue past a few thousand.
 - **Catalogue**: move quests to Postgres with an admin UI.
