@@ -4,6 +4,7 @@ import { ADDONS, DELIVERY, FEEDBACK_REASONS, TRAITS } from '../engine/recommend.
 import multipart from '@fastify/multipart';
 import { EmailTakenError } from '../store/db.js';
 import { MAX_UPLOAD_BYTES, PhotoError } from '../store/photos.js';
+import unsubscribe from './unsubscribe.js';
 
 // JSON schemas: Fastify compiles these into fast validators and serialisers.
 const preferences = {
@@ -314,6 +315,8 @@ export default async function api(app, { service, secureCookies = false, cronSec
     if (!cronSecret || given.length !== expected.length || !timingSafeEqual(given, expected)) return reply.code(404).send({ error: 'Not found' });
     return service.runNudges();
   });
+
+  await app.register(unsubscribe, { service });
 
   // ---------- photos ----------
   // One file per request, nothing else in the form.

@@ -1,7 +1,7 @@
 // Business logic. Routes stay thin; the hot paths here are read-through
 // cached so a typical request costs one Redis GET and some arithmetic.
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { QUEST_BY_ID } from './data/quests.js';
 import { processPhoto } from './store/photos.js';
 import { buttonEmail } from './notify.js';
@@ -48,6 +48,7 @@ export function createService({
   pusher = { publicKey: null, send: async () => 'unconfigured' },
   weather = null, // (lat, lon, day) -> description or null
   appUrl = 'http://localhost:3000',
+  unsubscribeSecret = null, // signs unsubscribe links; reminder emails need it
   log = console,
 }) {
   const userKey = (id) => `user:${id}`;
@@ -66,7 +67,7 @@ export function createService({
   async function present(user) {
     const today = dayOf(user);
     const start = weekStart(today);
-    const { lastNudgeDay, ...rest } = user;
+    const { lastNudgeDay, nudgeSent, ...rest } = user;
     return {
       ...rest,
       streak: currentStreak(user, today, planOf(user).streakProtection),
@@ -193,30 +194,74 @@ export function createService({
     };
   }
 
+  // The link in reminder emails: the user id plus an HMAC of it, so it works
+  // without signing in and can't be made for someone else. It doesn't expire,
+  // and all it can do is turn off that user's reminder emails.
+  const unsubscribeMac = (userId) => createHmac('sha256', unsubscribeSecret).update(`unsubscribe-email:${userId}`).digest('base64url');
+  const unsubscribeToken = (userId) => `${userId}.${unsubscribeMac(userId)}`;
+
+  /** The user id an unsubscribe token was made for, or null. */
+  function readUnsubscribeToken(token) {
+    const [, userId, mac] = /^([0-9a-f-]{36})\.([\w-]{43})$/.exec(String(token ?? '')) ?? [];
+    if (!userId || !unsubscribeSecret) return null;
+    return timingSafeEqual(Buffer.from(mac), Buffer.from(unsubscribeMac(userId))) ? userId : null;
+  }
+
+  async function sendNudgeEmail(user, day, quest) {
+    const url = link({ from: 'nudge' });
+    const stop = `${appUrl.replace(/\/$/, '')}/api/unsubscribe?${new URLSearchParams({ token: unsubscribeToken(user.id) })}`;
+    const why = 'You get this because you turned on daily reminders.';
+    return mailer.send({
+      to: user.email,
+      subject: `Today's quest: ${quest.title}`,
+      text: `${quest.title}\n\n${quest.description}\n\nOpen it: ${url}\n\n${why} Unsubscribe from reminder emails: ${stop}`,
+      html: buttonEmail({ heading: quest.title, body: quest.description, button: 'Open my quest', url, footer: why, footerLink: { text: 'Unsubscribe', url: stop } }),
+      // RFC 8058: mail apps show their own unsubscribe button and POST to the link.
+      headers: { 'List-Unsubscribe': `<${stop}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' },
+      idempotencyKey: `nudge/${user.id}/${day}`,
+    });
+  }
+
+  // Sends today's reminder by email and to each push device. One failing
+  // doesn't stop the others. Each success is saved at once in `nudgeSent`, so
+  // the next hourly run retries only what failed.
   async function sendNudge(user, day) {
+    const result = { sent: 0, failed: 0 };
     const daily = await getDaily(user, day);
     const open = daily.quests.find((q) => !daily.completed.includes(q.id));
-    if (!open) return 0;
+    if (!open) return result;
     const quest = QUEST_BY_ID.get(open.id);
-    const url = link({ from: 'nudge' });
-    let sent = 0;
-    if (user.nudge?.email && user.email) {
-      const ok = await mailer.send({
-        to: user.email,
-        subject: `Today's quest: ${quest.title}`,
-        text: `${quest.title}\n\n${quest.description}\n\nOpen it: ${url}\n\nYou get this because you turned on daily reminders. Turn them off in Settings.`,
-        html: buttonEmail({ heading: quest.title, body: quest.description, button: 'Open my quest', url, footer: 'You get this because you turned on daily reminders. Turn them off in Settings.' }),
-      });
-      if (ok) sent++;
+    const done = user.nudgeSent?.day === day ? user.nudgeSent : { day, email: false, push: [] };
+    const attempt = async (deliver, markDone) => {
+      let ok;
+      try {
+        ok = await deliver();
+      } catch (e) {
+        result.failed++;
+        log.error?.(e);
+        return;
+      }
+      if (!ok) return;
+      result.sent++;
+      markDone();
+      await db.updateUser(user.id, { nudgeSent: done });
+    };
+
+    if (user.nudge?.email && user.email && !done.email) {
+      await attempt(() => sendNudgeEmail(user, day, quest), () => { done.email = true; });
     }
     if (user.nudge?.push) {
       for (const sub of await db.listPushSubscriptions(user.id)) {
-        const r = await pusher.send(sub, { title: 'Your quest is ready', body: quest.title, url: '/?from=nudge' });
-        if (r === 'gone') await db.deletePushSubscription(sub.endpoint);
-        if (r === 'sent') sent++;
+        const device = hashToken(sub.endpoint);
+        if (done.push.includes(device)) continue;
+        await attempt(async () => {
+          const r = await pusher.send(sub, { title: 'Your quest is ready', body: quest.title, url: '/?from=nudge' });
+          if (r === 'gone') await db.deletePushSubscription(sub.endpoint);
+          return r === 'sent';
+        }, () => done.push.push(device));
       }
     }
-    return sent;
+    return result;
   }
 
   // The database holds the daily list; the cache holds a copy. Losing the
@@ -641,20 +686,44 @@ export function createService({
       return { ok: true };
     },
 
-    /** Run by the hourly cron. Sends each opted-in user one reminder a day. */
+    /** Whether an unsubscribe link is genuine. Changes nothing. */
+    checkUnsubscribeToken: (token) => readUnsubscribeToken(token) !== null,
+
+    /** Turns off reminder emails for the link's user. Push stays as it is. False for a bad link. */
+    async unsubscribeEmail(token) {
+      const userId = readUnsubscribeToken(token);
+      const user = userId && await db.disableEmailNudge(userId);
+      if (!user) return false;
+      await writeUser(user);
+      return true;
+    },
+
+    /**
+     * Run by the hourly cron. Sends each opted-in user one reminder a day.
+     * `sent` and `failed` count deliveries: an email or one push device each.
+     */
     async runNudges() {
       const stats = { checked: 0, sent: 0, failed: 0 };
-      for (const user of await db.listUsersWithNudges()) {
+      const due = (user) => {
+        if (user.lastNudgeDay === dayOf(user)) return false;
+        const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: user.timeZone, hour: 'numeric', hourCycle: 'h23' }).format(now()));
+        const from = user.nudge?.hour ?? 8;
+        return hour >= from && hour < from + NUDGE_WINDOW_HOURS;
+      };
+      for (const listed of await db.listUsersWithNudges()) {
         stats.checked++;
         try {
+          if (!due(listed)) continue;
+          // The list can be minutes old by now. Read the user again, so someone
+          // who just unsubscribed gets nothing.
+          const user = await db.getUser(listed.id);
+          if (!user || !due(user)) continue;
           const day = dayOf(user);
-          if (user.lastNudgeDay === day) continue;
-          const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: user.timeZone, hour: 'numeric', hourCycle: 'h23' }).format(now()));
-          const from = user.nudge?.hour ?? 8;
-          if (hour < from || hour >= from + NUDGE_WINDOW_HOURS) continue;
-          const sent = await sendNudge(user, day);
-          await writeUser(await db.updateUser(user.id, { lastNudgeDay: day }));
+          const { sent, failed } = await sendNudge(user, day);
           stats.sent += sent;
+          stats.failed += failed;
+          // With a failure the day stays open, and the next run tries again.
+          if (!failed) await writeUser(await db.updateUser(user.id, { lastNudgeDay: day }));
         } catch (e) {
           stats.failed++;
           log.error?.(e);

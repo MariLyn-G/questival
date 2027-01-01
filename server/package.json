@@ -11,7 +11,7 @@
   "scripts": {
     "start": "node src/cluster.js",
     "dev": "WEB_CONCURRENCY=1 node --watch src/index.js",
-    "test": "node --test test/*.test.js",
+    "test": "node --test --test-concurrency=1 test/*.test.js",
     "loadtest": "node ../loadtest/run.js"
   },
   "license": "MIT",
