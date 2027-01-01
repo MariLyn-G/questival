@@ -544,10 +544,39 @@
         <p class="dialog-note" id="set-wx-note">Share a rough location (about 10 km) and rainy days get indoor quests. Your exact position is never sent.</p>
         <div class="dialog-actions start"><button type="button" class="btn btn-white btn-sm btn3d" id="set-wx">Use my location</button></div>
       </section>
+      <section class="set-group" aria-labelledby="set-email-h">
+        <h3 id="set-email-h">Email</h3>
+        <p class="dialog-note" id="set-email-note"></p>
+        <form id="set-email-form" class="set-email-form">
+          <label for="set-email">New email<input name="email" id="set-email" type="email" required maxlength="200" autocomplete="email" /></label>
+          <p class="error" id="set-email-error" role="alert"></p>
+          <div class="dialog-actions start"><button type="submit" class="btn btn-white btn-sm btn3d" id="set-email-submit">Send confirmation link</button></div>
+        </form>
+        <p class="dialog-note" id="set-email-sent" role="status"></p>
+      </section>
+      <section class="set-group" aria-labelledby="set-delete-h">
+        <h3 id="set-delete-h">Delete account</h3>
+        <p class="dialog-note">Erase your account, quest log and photos for good.</p>
+        <div class="dialog-actions start"><button type="button" class="btn btn-white btn-sm btn3d" id="set-delete">Delete my account</button></div>
+      </section>
       <div class="dialog-actions">
         <button type="button" class="btn btn-lime btn-md btn3d" id="settings-close">Done</button>
       </div>
     </div>
+  </dialog>
+
+  <dialog id="delete-account" aria-labelledby="delete-title">
+    <form id="delete-form" class="dialog-body" autocomplete="off">
+      <h2 id="delete-title">Delete your account?</h2>
+      <p class="dialog-note">This erases your profile, quest log, notes, photos, XP, streak and reminders, and signs you out on every device. It can't be undone.</p>
+      <p class="dialog-note">Group quests you started stay open for the friends who joined, without your name.</p>
+      <label for="delete-confirm">Type DELETE to confirm<input name="confirm" id="delete-confirm" required autocapitalize="characters" spellcheck="false" /></label>
+      <p class="error" id="delete-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-white btn-md btn3d" id="delete-cancel">Keep my account</button>
+        <button type="submit" class="btn btn-pink btn-md btn3d" id="delete-submit" disabled>Delete for good</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="invite" aria-labelledby="invite-title">

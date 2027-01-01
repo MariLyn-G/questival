@@ -981,6 +981,9 @@ const pushSupported = () => Boolean(state.meta?.push) && 'serviceWorker' in navi
 
 function openSettings() {
   renderSettings();
+  $('#set-email-form').reset();
+  $('#set-email-error').textContent = '';
+  $('#set-email-sent').textContent = '';
   $('#settings').showModal();
 }
 
@@ -1008,6 +1011,57 @@ function renderSettings() {
   $('#set-wx-note').textContent = u.location
     ? 'Using the weather near you to pick quests. Only a rough location (about 10 km) is stored.'
     : 'Share a rough location (about 10 km) and rainy days get indoor quests. Your exact position is never stored.';
+  $('#set-email-note').textContent = u.email
+    ? `You sign in with ${u.email}. A new address takes over once you open the link we send to it.`
+    : 'Your pass has no email, so you can\'t sign back in if you sign out or switch devices. Add one and open the link we send to it.';
+}
+
+async function submitEmail(e) {
+  e.preventDefault();
+  const f = e.target;
+  if (!f.reportValidity()) return;
+  const btn = $('#set-email-submit');
+  const email = f.elements.email.value.trim();
+  $('#set-email-error').textContent = '';
+  $('#set-email-sent').textContent = '';
+  btn.disabled = true;
+  try {
+    await api(me('/email'), { method: 'POST', body: { email } });
+    f.reset();
+    $('#set-email-sent').textContent = `Check the inbox of ${email}. The link works once and expires in an hour.`;
+  } catch (err) {
+    $('#set-email-error').textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function openDelete() {
+  $('#delete-form').reset();
+  $('#delete-error').textContent = '';
+  $('#delete-submit').disabled = true;
+  $('#settings').close();
+  $('#delete-account').showModal();
+}
+
+async function submitDelete(e) {
+  e.preventDefault();
+  const btn = $('#delete-submit');
+  const { id } = state.user;
+  btn.disabled = true;
+  $('#delete-error').textContent = '';
+  try {
+    await api(me(), { method: 'DELETE' });
+  } catch (err) {
+    $('#delete-error').textContent = err.message;
+    btn.disabled = false;
+    return;
+  }
+  // What this browser kept: today's progress marks and the push subscription.
+  try { for (const k of Object.keys(localStorage)) if (k.startsWith('questival:') && k.includes(id)) localStorage.removeItem(k); } catch { /* private mode */ }
+  navigator.serviceWorker?.getRegistration().then((r) => r?.pushManager?.getSubscription()).then((s) => s?.unsubscribe()).catch(() => {});
+  $('#delete-account').close();
+  signedOut('Your account and everything in it is deleted');
 }
 
 async function saveSettings(body, { refresh = false } = {}) {
@@ -1162,6 +1216,11 @@ function wire() {
   $('#set-nudge-push').addEventListener('change', (e) => togglePush(e.target.checked));
   $('#set-nudge-hour').addEventListener('change', (e) => saveSettings({ nudge: { hour: Number(e.target.value) } }));
   $('#set-wx').addEventListener('click', toggleWeather);
+  $('#set-email-form').addEventListener('submit', submitEmail);
+  $('#set-delete').addEventListener('click', openDelete);
+  $('#delete-form').addEventListener('submit', submitDelete);
+  $('#delete-confirm').addEventListener('input', (e) => { $('#delete-submit').disabled = e.target.value.trim().toUpperCase() !== 'DELETE'; });
+  $('#delete-cancel').addEventListener('click', () => $('#delete-account').close());
   $('#invite-close').addEventListener('click', () => $('#invite').close());
   $('#quiz-exit').addEventListener('click', () => (state.user ? openDashboard() : show('home')));
   $('#quiz-submit').addEventListener('click', submitQuiz);
@@ -1191,10 +1250,12 @@ async function init() {
   renderPricing();
   renderHero();
 
-  // Links from emails and invites: ?login=TOKEN, ?join=CODE. Strip them from
+  // Links from emails and invites: ?login=TOKEN, ?confirm=TOKEN
+  // (a new email), ?join=CODE. Strip them from
   // the address bar right away so they don't end up in history or shares.
   const params = new URLSearchParams(location.search);
   const login = params.get('login');
+  const confirm = params.get('confirm');
   const join = params.get('join');
   if (location.search) history.replaceState(null, '', location.pathname + location.hash);
 
@@ -1204,12 +1265,18 @@ async function init() {
       toast(`Signed in. Welcome back, ${state.user.name}.`);
     } catch (e) { toast(e.message); }
   }
+  let confirmed = null;
+  if (confirm) {
+    // Before loading the user, so Settings shows the new address.
+    try { confirmed = `${(await api('/auth/email', { method: 'POST', body: { token: confirm } })).email} is confirmed. Sign in with it from now on.`; } catch (e) { confirmed = e.message; }
+  }
   if (!state.user) {
     try { const u = await api('/auth/me'); if (u?.id) state.user = u; } catch { /* offline */ }
   }
   setSignedIn(Boolean(state.user));
   if (state.user) await openDashboard();
   else show('home');
+  if (confirmed) toast(confirmed);
   if (join) openJoin(join);
   else resumePendingJoin();
 }

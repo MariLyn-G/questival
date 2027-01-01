@@ -79,6 +79,14 @@ CREATE TABLE IF NOT EXISTS login_tokens (
   user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   expires_at timestamptz NOT NULL
 );
+-- A new email waiting for its confirmation link to be opened. One per user:
+-- asking again replaces it, so only the newest link works.
+CREATE TABLE IF NOT EXISTS email_tokens (
+  user_id    uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  token_hash text NOT NULL UNIQUE,
+  email      text NOT NULL,
+  expires_at timestamptz NOT NULL
+);
 
 -- Thumbs up or down on a quest, with optional reasons.
 CREATE TABLE IF NOT EXISTS feedback (
@@ -93,11 +101,21 @@ CREATE TABLE IF NOT EXISTS feedback (
 CREATE TABLE IF NOT EXISTS quest_groups (
   id         uuid PRIMARY KEY,
   code       text NOT NULL UNIQUE,
-  owner_id   uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  owner_id   uuid REFERENCES users(id) ON DELETE SET NULL,
   quest_id   text NOT NULL,
   day        date NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+-- A group outlives the account of whoever started it, so its other members
+-- keep it. Older databases deleted the group with its owner.
+DO $$
+BEGIN
+  IF (SELECT confdeltype FROM pg_constraint WHERE conname = 'quest_groups_owner_id_fkey' AND conrelid = 'quest_groups'::regclass) = 'c' THEN
+    ALTER TABLE quest_groups ALTER COLUMN owner_id DROP NOT NULL;
+    ALTER TABLE quest_groups DROP CONSTRAINT quest_groups_owner_id_fkey;
+    ALTER TABLE quest_groups ADD CONSTRAINT quest_groups_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE SET NULL;
+  END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS group_members (
   group_id  uuid NOT NULL REFERENCES quest_groups(id) ON DELETE CASCADE,
   user_id   uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -122,11 +140,18 @@ ALTER TABLE completions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE daily_lists ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE login_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE email_tokens ENABLE ROW LEVEL SECURITY;
 ALTER TABLE feedback ENABLE ROW LEVEL SECURITY;
 ALTER TABLE quest_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE group_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE push_subscriptions ENABLE ROW LEVEL SECURITY;
 `;
+
+// Run one statement at a time: as a single script Postgres would hold locks on
+// every table at once, and a start during live traffic could deadlock with a
+// request. Each statement is idempotent, so stopping halfway is safe. Lines
+// inside a DO block are indented or start with END, so this doesn't split them.
+const SCHEMA_STATEMENTS = SCHEMA.split(/;\n(?! |END )/).filter((s) => s.trim());
 
 // Daily lists older than this are deleted when a new one is saved.
 const DAILY_KEEP_DAYS = 7;
@@ -145,6 +170,7 @@ class MemoryDb {
   dailies = new Map(); // `${userId}:${day}` -> { rerolls, quests }
   sessions = new Map(); // tokenHash -> { userId, expiresAt }
   loginTokens = new Map(); // tokenHash -> { userId, expiresAt }
+  emailTokens = new Map(); // userId -> { tokenHash, email, expiresAt }
   feedback = new Map(); // `${userId}:${questId}` -> { questId, vote, reasons }
   groups = new Map(); // id -> group
   members = new Map(); // groupId -> Map(userId -> joinedAt)
@@ -190,6 +216,37 @@ class MemoryDb {
     Object.assign(u, structuredClone(patch));
     return structuredClone(u);
   }
+  /**
+   * Delete a user and everything that belongs to them. Groups they started
+   * stay for the other members, without an owner; groups with nobody left go.
+   * Returns the cache keys' ingredients ({ sessions, days }), or null if there
+   * is no such user.
+   */
+  async deleteUser(id) {
+    const u = this.users.get(id);
+    if (!u) return null;
+    const sessions = [...this.sessions].filter(([, s]) => s.userId === id).map(([hash]) => hash);
+    const dailies = [...this.dailies.keys()].filter((k) => k.startsWith(`${id}:`));
+    for (const hash of sessions) this.sessions.delete(hash);
+    for (const key of dailies) this.dailies.delete(key);
+    for (const map of [this.loginTokens, this.feedback, this.pushSubs]) {
+      for (const [key, v] of map) if (v.userId === id) map.delete(key);
+    }
+    for (const g of this.groups.values()) {
+      const m = this.members.get(g.id);
+      m.delete(id);
+      if (g.ownerId === id) g.ownerId = null;
+      if (!m.size) {
+        this.groups.delete(g.id);
+        this.members.delete(g.id);
+      }
+    }
+    this.emailTokens.delete(id);
+    this.completions.delete(id);
+    if (u.email) this.emails.delete(u.email);
+    this.users.delete(id);
+    return { sessions, days: dailies.map((k) => k.slice(id.length + 1)) };
+  }
   async listUsersWithNudges() {
     return [...this.users.values()].filter((u) => u.nudge?.email || u.nudge?.push).map((u) => structuredClone(u));
   }
@@ -221,6 +278,25 @@ class MemoryDb {
     const t = this.loginTokens.get(tokenHash);
     this.loginTokens.delete(tokenHash);
     return t && t.expiresAt > now.toISOString() ? t.userId : null;
+  }
+  /** Replaces any earlier pending change of the same user. */
+  async saveEmailToken(tokenHash, userId, email, expiresAt) {
+    this.emailTokens.set(userId, { tokenHash, email, expiresAt });
+  }
+  /**
+   * Single use: switches the user to the address the link was sent to and
+   * drops unused sign-in links, which went to the old address. Returns
+   * { user, previous }, or null for a bad or expired token. Throws
+   * EmailTakenError if the address got an account in the meantime.
+   */
+  async confirmEmail(tokenHash, now) {
+    const [userId, t] = [...this.emailTokens].find(([, v]) => v.tokenHash === tokenHash) ?? [];
+    if (!t || t.expiresAt <= now.toISOString()) return null;
+    const previous = this.users.get(userId).email;
+    const user = await this.updateUser(userId, { email: t.email });
+    this.emailTokens.delete(userId);
+    for (const [hash, l] of this.loginTokens) if (l.userId === userId) this.loginTokens.delete(hash);
+    return { user, previous };
   }
 
   // ---------- feedback ----------
@@ -388,7 +464,7 @@ class PostgresDb {
     const client = await this.pool.connect();
     try {
       await client.query('SELECT pg_advisory_lock(727001)');
-      await client.query(SCHEMA);
+      for (const statement of SCHEMA_STATEMENTS) await client.query(statement);
     } finally {
       await client.query('SELECT pg_advisory_unlock(727001)').catch(() => {});
       client.release();
@@ -444,6 +520,36 @@ class PostgresDb {
       throw e;
     }
   }
+  async deleteUser(id) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Lock the user's groups first (addGroupMember locks them too), so the
+      // next statement sees anyone who was joining at the same moment.
+      await client.query(
+        'SELECT 1 FROM quest_groups WHERE id IN (SELECT group_id FROM group_members WHERE user_id = $1) ORDER BY id FOR UPDATE',
+        [id],
+      );
+      await client.query(
+        `DELETE FROM quest_groups g
+         WHERE g.id IN (SELECT group_id FROM group_members WHERE user_id = $1)
+           AND NOT EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = g.id AND m.user_id <> $1)`,
+        [id],
+      );
+      const sessions = await client.query('DELETE FROM sessions WHERE user_id = $1 RETURNING token_hash', [id]);
+      const days = await client.query('DELETE FROM daily_lists WHERE user_id = $1 RETURNING day', [id]);
+      // Every other table that points at the user cascades, except
+      // quest_groups.owner_id, which is set to null.
+      const { rowCount } = await client.query('DELETE FROM users WHERE id = $1', [id]);
+      await client.query('COMMIT');
+      return rowCount ? { sessions: sessions.rows.map((r) => r.token_hash), days: days.rows.map((r) => isoDay(r.day)) } : null;
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
   async listUsersWithNudges() {
     const { rows } = await this.pool.query("SELECT * FROM users WHERE (nudge->>'email')::boolean OR (nudge->>'push')::boolean");
     return rows.map(rowToUser);
@@ -474,6 +580,35 @@ class PostgresDb {
   async consumeLoginToken(tokenHash, now) {
     const { rows } = await this.pool.query('DELETE FROM login_tokens WHERE token_hash = $1 RETURNING user_id, expires_at', [tokenHash]);
     return rows[0] && rows[0].expires_at > now ? rows[0].user_id : null;
+  }
+  async saveEmailToken(tokenHash, userId, email, expiresAt) {
+    await this.pool.query(
+      `INSERT INTO email_tokens (user_id, token_hash, email, expires_at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id) DO UPDATE SET token_hash = EXCLUDED.token_hash, email = EXCLUDED.email, expires_at = EXCLUDED.expires_at`,
+      [userId, tokenHash, email, expiresAt],
+    );
+  }
+  async confirmEmail(tokenHash, now) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: [t] } = await client.query('DELETE FROM email_tokens WHERE token_hash = $1 RETURNING user_id, email, expires_at', [tokenHash]);
+      if (!t || t.expires_at <= now) {
+        await client.query('COMMIT');
+        return null;
+      }
+      const { rows: [old] } = await client.query('SELECT email FROM users WHERE id = $1 FOR UPDATE', [t.user_id]);
+      const { rows: [user] } = await client.query('UPDATE users SET email = $2 WHERE id = $1 RETURNING *', [t.user_id, t.email]);
+      await client.query('DELETE FROM login_tokens WHERE user_id = $1', [t.user_id]);
+      await client.query('COMMIT');
+      return { user: rowToUser(user), previous: old.email };
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      if (e.code === '23505') throw new EmailTakenError();
+      throw e;
+    } finally {
+      client.release();
+    }
   }
 
   // ---------- feedback ----------
@@ -525,7 +660,11 @@ class PostgresDb {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      await client.query('SELECT 1 FROM quest_groups WHERE id = $1 FOR UPDATE', [groupId]);
+      const { rowCount } = await client.query('SELECT 1 FROM quest_groups WHERE id = $1 FOR UPDATE', [groupId]);
+      if (!rowCount) {
+        await client.query('ROLLBACK');
+        return false;
+      }
       const { rows: [{ n, mine }] } = await client.query(
         'SELECT count(*)::int AS n, bool_or(user_id = $2) AS mine FROM group_members WHERE group_id = $1',
         [groupId, userId],

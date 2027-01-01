@@ -5,7 +5,7 @@
 // (phone photos carry the GPS position they were taken at, often someone's
 // home), and it caps the size we store and serve.
 //
-// Storage is behind a small interface (put / read / remove). Local disk works
+// Storage is behind a small interface (put / read / remove / removeAll). Local disk works
 // for development and a single server. S3-compatible storage (Cloudflare R2,
 // AWS S3, MinIO) is used when PHOTO_S3_BUCKET is set, and is required where the
 // disk doesn't survive restarts, such as Cloudflare Containers.
@@ -90,6 +90,11 @@ class LocalPhotoStore {
   async remove(userId, photoId) {
     await Promise.all(Object.keys(SIZES).map((s) => fs.rm(this.#file(userId, photoId, s), { force: true })));
   }
+  /** Delete everything stored for a user. */
+  async removeAll(userId) {
+    if (!UUID.test(userId)) throw new PhotoError(404, 'Photo not found');
+    await fs.rm(path.join(this.dir, userId), { recursive: true, force: true });
+  }
 }
 
 // Talks to any S3-compatible API with signed requests (SigV4).
@@ -133,6 +138,28 @@ export class S3PhotoStore {
   }
   async remove(userId, photoId) {
     await Promise.all(Object.keys(SIZES).map((s) => this.#send(this.#url(userId, photoId, s), { method: 'DELETE' }, [200, 204, 404])));
+  }
+  /**
+   * Delete everything stored for a user. Lists the user's folder instead of
+   * trusting the ids in the database, so files left behind by a failed
+   * replace go too. The credentials need permission to list the bucket.
+   */
+  async removeAll(userId) {
+    if (!UUID.test(userId)) throw new PhotoError(404, 'Photo not found');
+    const prefix = `${userId}/`;
+    let after = '';
+    for (;;) {
+      const query = new URLSearchParams({ 'list-type': '2', prefix, ...(after ? { 'start-after': after } : {}) });
+      const xml = await (await this.#send(`${this.base}?${query}`, { method: 'GET' })).text();
+      // Our keys are UUIDs plus a suffix, so they never contain XML escapes.
+      const keys = [...xml.matchAll(/<Key>([^<]+)<\/Key>/g)].map((m) => m[1]);
+      if (keys.some((k) => !k.startsWith(prefix))) throw new Error('Photo storage listed files outside the requested folder');
+      for (let i = 0; i < keys.length; i += 20) {
+        await Promise.all(keys.slice(i, i + 20).map((k) => this.#send(`${this.base}/${k}`, { method: 'DELETE' }, [200, 204, 404])));
+      }
+      if (!keys.length || !/<IsTruncated>true<\/IsTruncated>/.test(xml)) return;
+      after = keys.at(-1);
+    }
   }
 }
 
