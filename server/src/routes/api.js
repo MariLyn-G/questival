@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { CATALOGUE, CATEGORIES, QUESTS, TEMPLATE_COUNT } from '../data/quests.js';
 import { HOBBIES } from '../data/hobbies.js';
-import { ADDONS, DELIVERY, FEEDBACK_REASONS, TRAITS } from '../engine/recommend.js';
+import { DELIVERY, FEEDBACK_REASONS, TRAITS } from '../engine/recommend.js';
 import multipart from '@fastify/multipart';
 import { EmailTakenError } from '../store/db.js';
 import { MAX_UPLOAD_BYTES, PhotoError } from '../store/photos.js';
@@ -30,6 +30,7 @@ const userIdParams = {
   properties: { id: { type: 'string', format: 'uuid' } },
 };
 
+// 'legend' means explorer now; pages loaded before the change still send it.
 const planId = { type: 'string', enum: ['free', 'explorer', 'legend'] };
 const questParams = {
   type: 'object',
@@ -81,8 +82,6 @@ export default async function api(app, { service, secureCookies = false, cronSec
     traits: Object.keys(TRAITS),
     questCount: QUESTS.length,
     templateCount: TEMPLATE_COUNT,
-    delivery: DELIVERY,
-    addons: Object.values(ADDONS),
     ...service.capabilities(),
   }));
 
@@ -233,6 +232,32 @@ export default async function api(app, { service, secureCookies = false, cronSec
     preHandler: self,
     schema: { params: userIdParams, body: { type: 'object', required: ['plan'], properties: { plan: planId } } },
   }, async (req) => service.changePlan(req.params.id, req.body.plan));
+
+  // ---------- payments ----------
+  // Each call makes several requests to Stripe.
+  const billingLimit = { rateLimit: { max: 20, timeWindow: '15 minutes' } };
+
+  app.post('/users/:id/billing/checkout', {
+    preHandler: self,
+    schema: { params: userIdParams, body: { type: 'object', required: ['interval'], additionalProperties: false, properties: { interval: { type: 'string', enum: ['month', 'year'] } } } },
+    config: billingLimit,
+  }, async (req) => service.checkout(req.params.id, req.body.interval));
+
+  app.post('/users/:id/billing/portal', {
+    preHandler: self,
+    schema: { params: userIdParams, body: { type: ['object', 'null'], additionalProperties: false, properties: { cancel: { type: 'boolean' } } } },
+    config: billingLimit,
+  }, async (req) => service.billingPortal(req.params.id, { cancel: req.body?.cancel ?? false }));
+
+  app.get('/users/:id/billing', { schema: { params: userIdParams }, preHandler: self }, async (req) => service.freshUser(req.params.id));
+
+  // Stripe signs the exact bytes it sends, so this route, and only this one,
+  // gets the body unparsed. Invoices can be larger than the usual 16 KB.
+  await app.register(async (hook) => {
+    hook.removeAllContentTypeParsers();
+    hook.addContentTypeParser('*', { parseAs: 'buffer' }, (req, body, done) => done(null, body));
+    hook.post('/billing/webhook', { bodyLimit: 512 * 1024 }, async (req) => service.billingEvent(req.body ?? '', String(req.headers['stripe-signature'] ?? '')));
+  });
 
   app.put('/users/:id/timezone', {
     preHandler: self,

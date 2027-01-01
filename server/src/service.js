@@ -5,9 +5,10 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import { QUEST_BY_ID } from './data/quests.js';
 import { processPhoto } from './store/photos.js';
 import { buttonEmail } from './notify.js';
+import { BILLING_EVENTS } from './billing.js';
 import { EmailTakenError } from './store/db.js';
 import {
-  FEEDBACK_REASONS, PLANS, addDays, buildTaste, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart,
+  FEEDBACK_REASONS, PLANS, addDays, buildTaste, currentPlanId, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart,
   normalisePreferences, recommend, seasonContext, todayKey, weekStart,
 } from './engine/recommend.js';
 
@@ -47,6 +48,7 @@ export function createService({
   mailer = { configured: false, send: async () => false },
   pusher = { publicKey: null, send: async () => 'unconfigured' },
   weather = null, // (lat, lon, day) -> description or null
+  billing = null, // Stripe (billing.js); null means demo mode, where plans are free to change
   appUrl = 'http://localhost:3000',
   unsubscribeSecret = null, // signs unsubscribe links; reminder emails need it
   log = console,
@@ -58,7 +60,7 @@ export function createService({
   // request, so a request that was already running can't put the session back
   // in the cache and revive it. Outlives anything such a request could cache.
   const goneKey = (id) => `gone:${id}`;
-  const planOf = (user) => PLANS[user.plan] ?? PLANS.free;
+  const planOf = (user) => PLANS[currentPlanId(user.plan)] ?? PLANS.free;
   const dayOf = (user) => todayKey(now(), user.timeZone);
   const link = (params) => `${appUrl.replace(/\/$/, '')}/?${new URLSearchParams(params)}`;
 
@@ -67,9 +69,10 @@ export function createService({
   async function present(user) {
     const today = dayOf(user);
     const start = weekStart(today);
-    const { lastNudgeDay, nudgeSent, ...rest } = user;
+    const { lastNudgeDay, nudgeSent, stripeCustomerId, billingStatus, billingInterval, billingCancelsAt, ...rest } = user;
     return {
       ...rest,
+      ...(billing ? { billing: billingStatus ? { status: billingStatus, interval: billingInterval, cancelsAt: billingCancelsAt } : null } : {}),
       streak: currentStreak(user, today, planOf(user).streakProtection),
       week: { start, goal: user.weeklyGoal ?? 3, days: await db.completionDays(user.id, start) },
     };
@@ -295,10 +298,37 @@ export function createService({
     await saveDaily(user.id, await buildDaily(user, day, current.rerolls), { ifRerolls: current.rerolls });
   }
 
+  // Stripe's own error messages and status codes are for us, not the user.
+  async function askStripe(fn) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      log.error?.(e);
+      throw new HttpError(502, 'The payment service didn\'t answer. Try again in a moment.');
+    }
+  }
+
+  function needBilling() {
+    if (!billing) throw new HttpError(404, 'Payments are not set up on this server');
+  }
+
+  // Ask Stripe for the customer's current state instead of trusting the event:
+  // events can arrive late, twice or out of order.
+  async function syncBilling(customerId) {
+    const user = await db.getUserByStripeCustomer(customerId);
+    if (!user) return; // not one of ours, e.g. another product on the account
+    const seq = await db.nextBillingSeq(user.id);
+    const updated = await db.applyBilling(user.id, seq, await billing.entitlement(customerId));
+    if (!updated) return; // a later look-up was written first
+    await writeUser(updated);
+    if (updated.plan !== user.plan) await repickDaily(updated);
+  }
+
   return {
     plans: () => Object.values(PLANS),
 
-    capabilities: () => ({ push: pusher.publicKey, email: mailer.configured, feedbackReasons: FEEDBACK_REASONS }),
+    capabilities: () => ({ push: pusher.publicKey, email: mailer.configured, payments: Boolean(billing), feedbackReasons: FEEDBACK_REASONS }),
 
     previewCapacity: (rawPrefs) => dailyCapacity(normalisePreferences(rawPrefs)),
 
@@ -310,11 +340,13 @@ export function createService({
     },
 
     // ---------- sign-in ----------
-    async subscribe({ name, email, preferences, plan = 'free', timeZone = 'UTC' }) {
+    async subscribe({ name, email, preferences, plan: wanted = 'free', timeZone = 'UTC' }) {
+      const plan = currentPlanId(wanted);
       if (!PLANS[plan]) throw new HttpError(400, 'Unknown plan');
       if (!isValidTimeZone(timeZone)) throw new HttpError(400, 'Unknown time zone');
       const user = await db.createUser({ name, email: normEmail(email), timeZone, preferences: normalisePreferences(preferences) });
-      const withPlan = plan === 'free' ? user : await db.updateUser(user.id, { plan });
+      // With payments on everyone starts free; Checkout and the webhook do the rest.
+      const withPlan = plan === 'free' || billing ? user : await db.updateUser(user.id, { plan });
       return { user: await present(await writeUser(withPlan)), session: await startSession(user.id) };
     },
 
@@ -427,6 +459,10 @@ export function createService({
       if (!result) throw new HttpError(400, 'That link has expired or was already used. Ask for a new one in Settings.');
       const { user, previous } = result;
       await writeUser(user);
+      if (billing && user.stripeCustomerId) {
+        // Receipts go to this address. Not worth failing the change over.
+        try { await billing.updateEmail(user.stripeCustomerId, user.email); } catch (e) { log.error?.(e); }
+      }
       if (previous && previous !== user.email) {
         const body = 'The email on your Questival account was changed, and this address no longer signs in to it. If that wasn\'t you, someone else has access to your account.';
         try {
@@ -439,11 +475,22 @@ export function createService({
     },
 
     /**
-     * Deletes the account for good: photos, then the user with everything
-     * that hangs off it, then cached copies. Photos go first because without
-     * the account there would be no way to retry them.
+     * Deletes the account for good: the Stripe subscription, photos, then the
+     * user with everything that hangs off it, then cached copies. Stripe and
+     * photos go first because without the account there would be no way to
+     * retry them, and a subscription left behind keeps charging.
      */
     async deleteAccount(id) {
+      const { stripeCustomerId, billingStatus } = (await db.getUser(id)) ?? {};
+      if (stripeCustomerId && (billing || billingStatus)) {
+        try {
+          if (!billing) throw new Error(`User ${id} has a subscription but the STRIPE_* variables are not set`);
+          await billing.removeCustomer(stripeCustomerId);
+        } catch (e) {
+          log.error?.(e);
+          throw new HttpError(503, 'Your subscription could not be cancelled, so your account is still here. Try again in a few minutes.');
+        }
+      }
       try {
         await photos?.removeAll(id);
       } catch (e) {
@@ -509,14 +556,83 @@ export function createService({
       return present(await writeUser(updated));
     },
 
-    async changePlan(id, plan) {
+    async changePlan(id, wanted) {
+      const plan = currentPlanId(wanted);
       if (!PLANS[plan]) throw new HttpError(400, 'Unknown plan');
       await loadUser(id);
-      // Payment would be captured here (e.g. Stripe Checkout + webhook)
-      // before the plan is switched.
+      if (billing) {
+        if (plan !== 'free') throw new HttpError(402, 'Paid plans start at checkout');
+        // Leaving a paid plan from before payments were on is fine. A real
+        // subscription has to end in Stripe, or it would keep charging.
+        if ((await db.getUser(id)).billingStatus) throw new HttpError(409, 'Cancel your subscription under Manage billing');
+      }
       const user = await db.updateUser(id, { plan });
       await repickDaily(user);
       return present(await writeUser(user));
+    },
+
+    // ---------- payments ----------
+    /** Where to send the user to buy the paid plan, or switch between monthly and yearly. */
+    async checkout(id, interval) {
+      needBilling();
+      const user = await db.getUser(id);
+      if (!user) throw new HttpError(404, 'User not found');
+      // Without an email there is no way back into the account once the session ends.
+      if (!user.email) throw new HttpError(400, 'A paid plan needs a pass with an email address, so you can sign in again');
+      return askStripe(async () => {
+        const customer = await billing.ensureCustomer(user);
+        // Saved before anyone can pay, so the webhook always finds the user.
+        if (customer !== user.stripeCustomerId) {
+          const saved = await db.updateUser(id, { stripeCustomerId: customer });
+          if (!saved) throw new HttpError(404, 'User not found'); // deleted meanwhile
+          await writeUser(saved);
+        }
+        return {
+          url: await billing.buyUrl(customer, {
+            userId: id, interval, successUrl: link({ billing: 'success' }), cancelUrl: link({ billing: 'cancelled' }), portalUrl: link({ billing: 'portal' }),
+          }),
+        };
+      });
+    },
+
+    /** Where to send the user to change card, see invoices or cancel. */
+    async billingPortal(id, { cancel = false } = {}) {
+      needBilling();
+      const user = await db.getUser(id);
+      if (!user?.stripeCustomerId) throw new HttpError(409, 'There is no subscription to manage yet');
+      return askStripe(async () => ({ url: await billing.manageUrl(user.stripeCustomerId, { cancel, returnUrl: link({ billing: 'portal' }) }) }));
+    },
+
+    /** The user straight from the database, for the page that waits for a payment to land. */
+    async freshUser(id) {
+      const user = await db.getUser(id);
+      if (!user) throw new HttpError(404, 'User not found');
+      return present(await writeUser(user));
+    },
+
+    /** One webhook delivery. Throws on failure, so Stripe sends it again. */
+    async billingEvent(rawBody, signature) {
+      needBilling();
+      let event;
+      try {
+        event = billing.verifyEvent(rawBody, signature);
+      } catch {
+        throw new HttpError(400, 'Invalid signature');
+      }
+      if (await db.hasStripeEvent(event.id)) return { received: true, duplicate: true };
+      const c = event.data?.object?.customer;
+      const customerId = typeof c === 'string' ? c : c?.id;
+      if (BILLING_EVENTS.has(event.type) && customerId) {
+        try {
+          await syncBilling(customerId);
+        } catch (e) {
+          log.error?.(e);
+          throw new HttpError(500, 'Event not handled');
+        }
+      }
+      // Recorded last: a failure above must not mark it as done.
+      await db.addStripeEvent(event.id, event.type);
+      return { received: true };
     },
 
     async todaysQuests(id) {
@@ -615,7 +731,7 @@ export function createService({
     // ---------- group quests ----------
     async createGroup(id, questId) {
       const user = await loadUser(id);
-      if (!planOf(user).groupQuests) throw new HttpError(403, 'Group quests come with the Legend pass');
+      if (!planOf(user).groupQuests) throw new HttpError(403, 'Group quests come with the Explorer pass');
       const day = dayOf(user);
       const daily = await getDaily(user, day);
       if (!daily.quests.some((q) => q.id === questId)) throw new HttpError(400, 'That quest is not on today\'s list');

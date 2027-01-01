@@ -30,18 +30,13 @@ const BOLDS = [
   { label: 'Throw me in', sub: 'Strangers, stages, the unknown', v: 3 },
 ];
 const ENERGIES = [{ label: 'Low', v: 1 }, { label: 'Some', v: 2 }, { label: 'Lots', v: 3 }];
-const DELIVERIES = [
-  { label: 'App only', sub: 'Daily drops on your phone', v: 'app' },
-  { label: 'App + letters', sub: 'Plus printed quests by mail each month', v: 'app+letters' },
-  { label: 'Letters only', sub: 'Unplugged: printed quests each month', v: 'letters' },
-];
-const PILL_COLORS = { time: '#B9A8FF', budget: '#FFD23F', bold: '#8BE8FF', energy: '#FF9A52', delivery: '#FF4D8D' };
+const PILL_COLORS = { time: '#B9A8FF', budget: '#FFD23F', bold: '#8BE8FF', energy: '#FF9A52' };
 
 const state = {
   meta: null, plans: [], catalog: [], user: null, today: null, history: [],
-  pendingPlan: 'free', editing: false, featuredId: null, filter: 'all', cost: 'all', galleryMax: 6,
+  pendingOffer: 'free', editing: false, featuredId: null, filter: 'all', cost: 'all', galleryMax: 6,
   hobbies: [], hobbyCost: 'all', hobbyMax: 6, dashHobbyCost: 'all', dashHobbyPage: 0, timer: null, groups: [], reasonsOpen: null,
-  quiz: { interests: new Set(['urban', 'food']), social: 40, minutes: 60, budget: 1, boldness: 2, energy: 2, delivery: 'app', touched: new Set() },
+  quiz: { interests: new Set(['urban', 'food']), social: 40, minutes: 60, budget: 1, boldness: 2, energy: 2, touched: new Set() },
 };
 
 // ---------- utilities ----------
@@ -236,7 +231,26 @@ function planFeatures(p) {
     ...(p.earlySeasonal ? ['Seasonal quests a week early'] : []),
   ];
 }
-const PLAN_CTA = { free: ['Start free', 'btn-white'], explorer: ['Start my streak', 'btn-lime'], legend: ['Go Legend', 'btn-pink'] };
+const PLAN_CTA = { free: ['Start free', 'btn-white'], explorer: ['Go Explorer', 'btn-lime'] };
+
+const money = (n) => `$${Number.isInteger(n) ? n : n.toFixed(2)}`;
+const yearlySaving = (p) => Math.floor((1 - p.priceYearly / (p.priceMonthly * 12)) * 100);
+
+// What people choose from: free, and the paid plan by month or by year. In
+// demo mode nobody pays, so the paid plan is listed once.
+function offers() {
+  return state.plans.flatMap((p) => {
+    if (!p.priceMonthly) return [{ key: p.id, plan: p, interval: null, name: p.name, price: 'Free' }];
+    const month = { key: `${p.id}-month`, plan: p, interval: 'month', name: p.name, price: `${money(p.priceMonthly)}/mo` };
+    if (!state.meta.payments) return [month];
+    return [{ ...month, name: `${p.name}, monthly` }, { key: `${p.id}-year`, plan: p, interval: 'year', name: `${p.name}, yearly`, price: `${money(p.priceYearly)}/yr`, saving: yearlySaving(p) }];
+  });
+}
+
+function offerText(o, cap) {
+  const features = planFeatures(o.plan).slice(0, 2).join(' · ');
+  return el('div', {}, el('strong', { text: o.name }), el('small', { text: o.saving > 0 ? `Save ${o.saving}% · ${features}` : features }), planWarning(o.plan, cap));
+}
 
 function renderPricing() {
   $('#pricing-cards').replaceChildren(...state.plans.map((p) => {
@@ -245,27 +259,22 @@ function renderPricing() {
     return el('div', { class: `price-card${featured ? ' featured' : ''}` },
       featured ? el('span', { class: 'ribbon', text: 'RECOMMENDED' }) : null,
       el('div', { class: 'price-name', text: p.name }),
-      el('div', { class: 'price' }, el('strong', { text: p.priceMonthly ? `$${p.priceMonthly}` : 'Free' }), p.priceMonthly ? el('span', { text: '/ month' }) : null),
+      el('div', { class: 'price' }, el('strong', { text: p.priceMonthly ? money(p.priceMonthly) : 'Free' }), p.priceMonthly ? el('span', { text: '/ month' }) : null),
+      p.priceYearly ? el('div', { class: 'price-year', text: `or ${money(p.priceYearly)} a year, ${yearlySaving(p)}% less` }) : null,
       el('ul', { class: 'price-list' }, ...planFeatures(p).map((f) => el('li', {}, icon('i-check'), f))),
       el('button', { type: 'button', class: `btn ${cls} btn3d`, text: cta, onclick: () => (state.user ? openPlans() : goQuiz({ plan: p.id })) }));
   }));
-  const post = state.meta.addons?.find((a) => a.id === 'questPost');
-  if (post) {
-    $('#addon-price').textContent = `+$${post.priceMonthly}`;
-    for (const n of $$('.js-cards')) n.textContent = String(post.cardsPerMonth);
-  }
 }
 
 // =====================================================================
 // QUIZ
 // =====================================================================
-function goQuiz({ plan, interest, delivery, editing = false } = {}) {
+function goQuiz({ plan, interest, editing = false } = {}) {
   state.editing = editing;
-  if (plan) state.pendingPlan = plan;
+  if (plan) state.pendingOffer = offers().find((o) => o.plan.id === plan).key;
   const q = state.quiz;
   if (editing && state.user) loadPrefsIntoQuiz(state.user.preferences);
   if (interest) { q.interests.add(interest); q.touched.add('interests'); }
-  if (delivery) { q.delivery = delivery; q.touched.add('delivery'); }
   $('#quiz-kicker').textContent = editing ? 'YOUR PROFILE' : '2-MINUTE VIBE QUIZ';
   $('#quiz-title').textContent = editing ? 'Tune your quester profile' : 'Build your quester profile';
   $('#quiz-submit').replaceChildren(editing ? 'Save my profile' : 'Reveal my quests', icon('i-arrow'));
@@ -278,8 +287,8 @@ function loadPrefsIntoQuiz(p) {
   q.interests = new Set(p.interests);
   q.social = p.social === 'solo' ? 15 : p.social === 'group' ? 85 : 50;
   q.minutes = TIMES.reduce((best, t) => (Math.abs(t.v - p.minutes) < Math.abs(best.v - p.minutes) ? t : best)).v;
-  q.budget = p.budget; q.boldness = p.boldness; q.energy = p.energy; q.delivery = p.delivery ?? 'app';
-  q.touched = new Set(['interests', 'social', 'time', 'budget', 'bold', 'energy', 'delivery']);
+  q.budget = p.budget; q.boldness = p.boldness; q.energy = p.energy;
+  q.touched = new Set(['interests', 'social', 'time', 'budget', 'bold', 'energy']);
 }
 
 function quizPrefs() {
@@ -288,7 +297,7 @@ function quizPrefs() {
   return {
     interests: [...q.interests],
     traits: social === 'solo' ? ['introvert'] : social === 'group' ? ['extrovert'] : [],
-    social, minutes: q.minutes, budget: q.budget, boldness: q.boldness, energy: q.energy, delivery: q.delivery,
+    social, minutes: q.minutes, budget: q.budget, boldness: q.boldness, energy: q.energy,
   };
 }
 
@@ -314,9 +323,6 @@ function renderQuiz() {
   one('#q-budget', BUDGETS, 'budget', 'budget');
   one('#q-bold', BOLDS, 'bold', 'boldness');
   one('#q-energy', ENERGIES, 'energy', 'energy');
-  one('#q-delivery', DELIVERIES, 'delivery', 'delivery');
-  const letters = q.delivery !== 'app';
-  $('#letter-note').hidden = !letters;
 
   $('#q-social').value = String(q.social);
   const socialLabel = q.social < 35 ? 'Solo-first' : q.social > 65 ? 'Crowd-powered' : 'Flexible';
@@ -339,10 +345,10 @@ function renderQuiz() {
     el('div', { class: 'trait-row' }, el('span', { text: label }), el('span', { text: String(val) })),
     el('div', { class: 'trait-bar' }, el('span', { class: fill, vars: { '--w': `${val}%` } })))));
   const tags = [TIMES.find((t) => t.v === q.minutes)?.label ?? fmtMin(q.minutes), q.budget === 0 ? 'Free' : `Budget ${'$'.repeat(q.budget)}`,
-    ...[...q.interests].slice(0, 3).map((c) => cat(c).label), ...(letters ? ['Quest Post'] : [])];
+    ...[...q.interests].slice(0, 3).map((c) => cat(c).label)];
   $('#qc-tags').replaceChildren(...tags.map((t) => el('span', { text: t })));
 
-  const pct = Math.round((q.touched.size / 7) * 100);
+  const pct = Math.round((q.touched.size / 6) * 100);
   $('#qp-pct').textContent = `${pct}%`;
   $('#qp-fill').style.setProperty('width', `${pct}%`);
   $('#qc-sample-note').textContent = state.editing ? 'Saving re-picks today\'s unfinished quests' : 'Unlocks when you finish the quiz';
@@ -373,10 +379,19 @@ async function submitQuiz() {
   try {
     state.capacity = (await api('/recommendations', { method: 'POST', body: { preferences: quizPrefs(), count: 1 } })).capacity;
   } catch { state.capacity = null; }
-  renderPlanPick($('#signup-plans'), state.pendingPlan, (id) => { state.pendingPlan = id; });
+  renderPlanPick($('#signup-plans'), state.pendingOffer, (key) => { state.pendingOffer = key; signupCopy(); });
+  signupCopy();
   $('#signup-error').textContent = '';
   $('#signup').showModal();
   $('#signup-name').focus();
+}
+
+// With payments on, a paid plan continues to Stripe after the account is made.
+const pendingOffer = () => offers().find((o) => o.key === state.pendingOffer) ?? offers()[0];
+const paysAtSignup = () => Boolean(state.meta.payments && pendingOffer().interval);
+function signupCopy() {
+  if (state.meta.payments) $('#signup-pay-note').textContent = paysAtSignup() ? 'You pay on Stripe\'s page next. Cancel any time.' : 'The free pass needs no card.';
+  $('#signup-submit').textContent = paysAtSignup() ? 'Continue to payment' : 'Reveal my quests';
 }
 
 // Warn before someone picks a plan that promises more quests a day than
@@ -389,11 +404,10 @@ function planWarning(p, cap) {
 
 function renderPlanPick(container, selected, onPick) {
   const legend = container.querySelector('legend');
-  container.replaceChildren(...(legend ? [legend] : []), ...state.plans.map((p) => el('button', {
-    type: 'button', class: 'plan-opt', 'aria-pressed': String(p.id === selected),
-    onclick: () => { onPick(p.id); renderPlanPick(container, p.id, onPick); },
-  }, el('div', {}, el('strong', { text: p.name }), el('small', { text: planFeatures(p).slice(0, 2).join(' · ') }), planWarning(p, state.capacity)),
-    el('span', { class: 'po-price', text: p.priceMonthly ? `$${p.priceMonthly}/mo` : 'Free' }))));
+  container.replaceChildren(...(legend ? [legend] : []), ...offers().map((o) => el('button', {
+    type: 'button', class: 'plan-opt', 'aria-pressed': String(o.key === selected),
+    onclick: () => { onPick(o.key); renderPlanPick(container, o.key, onPick); },
+  }, offerText(o, state.capacity), el('span', { class: 'po-price', text: o.price }))));
 }
 
 async function submitSignup(e) {
@@ -403,9 +417,16 @@ async function submitSignup(e) {
   const btn = $('#signup-submit');
   btn.disabled = true;
   try {
-    const body = { name: f.elements.name.value.trim(), plan: state.pendingPlan, preferences: quizPrefs(), timeZone: browserTimeZone(), email: f.elements.email.value.trim() };
+    const body = { name: f.elements.name.value.trim(), plan: pendingOffer().plan.id, preferences: quizPrefs(), timeZone: browserTimeZone(), email: f.elements.email.value.trim() };
     state.user = await api('/subscriptions', { method: 'POST', body });
     setSignedIn(true);
+    if (paysAtSignup()) {
+      try {
+        // A pending group invite stays stored and opens after the payment.
+        await goToBilling('/billing/checkout', { interval: pendingOffer().interval });
+        return;
+      } catch (err) { toast(`Your free pass is ready, but checkout didn't open. ${err.message}`); }
+    }
     $('#signup').close();
     f.reset();
     await openDashboard();
@@ -486,15 +507,16 @@ function renderDashboard() {
   $('#level-sub').textContent = xps.length ? `Each quest earns ${Math.min(...xps)} to ${Math.max(...xps)} XP.` : '';
 
   // plan + promo
-  const letters = (user.preferences.delivery ?? 'app') !== 'app';
   $('#plan-name').textContent = plan.name;
-  $('#plan-desc').textContent = `${planFeatures(plan)[0]} · ${plan.rerollsPerDay ? `${plan.rerollsPerDay} rerolls` : 'no rerolls'}${letters ? ' · Quest Post on' : ''}`;
-  const next = { free: 'explorer', explorer: 'legend' }[plan.id];
+  $('#plan-desc').textContent = `${planFeatures(plan)[0]} · ${plan.rerollsPerDay ? `${plan.rerollsPerDay} rerolls` : 'no rerolls'}`;
+  const billing = billingNote(user.billing);
+  if (billing) $('#plan-desc').textContent = billing;
+  const next = { free: 'explorer' }[plan.id];
   $('#side-promo').hidden = !next;
   if (next) {
     const np = state.plans.find((p) => p.id === next);
     $('#promo-kicker').textContent = `${np.name.toUpperCase()} PASS`;
-    $('#promo-title').textContent = next === 'explorer' ? '3 quests a day and rerolls' : 'Group quests and seasonal packs';
+    $('#promo-title').textContent = `${np.questsPerDay} quests a day, and quests with friends`;
   }
 
   const wx = state.today.context?.weather;
@@ -532,7 +554,7 @@ function renderDrop(plan) {
     const left = state.today.rerollsLeft;
     actions = el('div', { class: 'qc-actions' },
       el('button', { type: 'button', class: 'btn btn-lime btn3d', text: 'Accept quest', onclick: () => { const a = accepted(); a.add(q.id); setAccepted(a); renderDashboard(); } }),
-      el('button', { type: 'button', class: 'btn btn-white btn3d', disabled: left === 0, onclick: reroll, title: left === 0 ? 'Explorer and Legend passes include rerolls' : null },
+      el('button', { type: 'button', class: 'btn btn-white btn3d', disabled: left === 0, onclick: reroll, title: left === 0 ? 'The Explorer pass includes rerolls' : null },
         icon('i-reroll'), 'Reroll', el('span', { class: 'count-tag', text: String(left) })),
       inviteButton(q, plan));
   } else if (status === 'active') {
@@ -1101,6 +1123,7 @@ function openDelete() {
   $('#delete-form').reset();
   $('#delete-error').textContent = '';
   $('#delete-submit').disabled = true;
+  $('#delete-billing').hidden = !state.user.billing;
   $('#settings').close();
   $('#delete-account').showModal();
 }
@@ -1186,21 +1209,70 @@ async function togglePush(on) {
   }
 }
 
+// ---------- payments (only when the server has Stripe set up) ----------
+/** Ask the API for a Stripe page and go there. */
+async function goToBilling(path, body) {
+  const { url } = await api(me(path), { method: 'POST', body });
+  location.assign(url);
+}
+
+function billingNote(billing) {
+  if (!billing) return '';
+  if (billing.cancelsAt) return `Your paid pass ends on ${new Date(billing.cancelsAt).toLocaleDateString([], { day: 'numeric', month: 'long' })}.`;
+  return ['active', 'trialing'].includes(billing.status) ? '' : 'Your last payment didn\'t go through. Update your card under Manage billing to get your pass back.';
+}
+
+// Back from Stripe. The plan changes when Stripe's webhook reaches the API,
+// usually within seconds, so check for a short while.
+async function afterBilling(result) {
+  if (!state.user) return;
+  if (result === 'cancelled') return toast('Checkout closed. Nothing was charged.');
+  const key = (u) => JSON.stringify([u.plan, u.billing]);
+  const before = key(state.user);
+  const paid = (u) => ['active', 'trialing'].includes(u.billing?.status);
+  const bought = result === 'success';
+  if (bought && !paid(state.user)) toast('Payment received. Setting up your pass…');
+  for (let i = 0; i < (bought ? 20 : 6); i++) {
+    let user;
+    try { user = await api(me('/billing')); } catch { user = null; }
+    if (!state.user) return; // signed out meanwhile
+    if (user && (key(user) !== before || (bought && paid(user)))) {
+      state.user = user;
+      await refreshDashboard();
+      const name = state.plans.find((p) => p.id === user.plan)?.name;
+      return toast(bought ? `You're on ${name} now` : 'Your pass is up to date');
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  if (bought) toast('Your payment is still being confirmed. Reload in a minute.');
+}
+
 function openPlans() {
   const box = $('#plans-dialog-list');
-  const render = () => box.replaceChildren(...state.plans.map((p) => el('button', {
-    type: 'button', class: `plan-opt${p.id === state.user.plan ? ' current' : ''}`, 'aria-pressed': String(p.id === state.user.plan),
+  $('#plans-manage').hidden = !state.user.billing;
+  const note = billingNote(state.user.billing);
+  $('#plans-dialog-note').textContent = note;
+  $('#plans-dialog-note').hidden = !note;
+  const isCurrent = (o) => {
+    const { plan, billing } = state.user;
+    if (o.plan.id !== plan) return false;
+    // With payments on, a pass kept from demo mode matches neither price.
+    return !o.interval || !state.meta.payments || billing?.interval === o.interval;
+  };
+  const render = () => box.replaceChildren(...offers().map((o) => el('button', {
+    type: 'button', class: `plan-opt${isCurrent(o) ? ' current' : ''}`, 'aria-pressed': String(isCurrent(o)),
     onclick: async () => {
-      if (p.id === state.user.plan) return;
+      if (isCurrent(o)) return;
       try {
-        state.user = await api(me('/plan'), { method: 'PUT', body: { plan: p.id } });
-        toast(`You're on ${p.name} now`);
+        if (state.meta.payments && o.interval) return await goToBilling('/billing/checkout', { interval: o.interval });
+        if (state.user.billing) return await goToBilling('/billing/portal', { cancel: true });
+        state.user = await api(me('/plan'), { method: 'PUT', body: { plan: o.plan.id } });
+        toast(`You're on ${o.plan.name} now`);
         render();
         await refreshDashboard();
       } catch (e) { toast(e.message); }
     },
-  }, el('div', {}, el('strong', { text: p.name }), el('small', { text: planFeatures(p).slice(0, 2).join(' · ') }), planWarning(p, state.today?.capacity)),
-    el('span', { class: 'po-price', text: p.id === state.user.plan ? 'Current' : p.priceMonthly ? `$${p.priceMonthly}/mo` : 'Free' }))));
+  }, offerText(o, state.today?.capacity), el('span', { class: 'po-price', text: isCurrent(o) ? 'Current' : o.price }))));
   render();
   $('#plans-dialog').showModal();
 }
@@ -1290,7 +1362,7 @@ function wire() {
   $('#signup-cancel').addEventListener('click', () => $('#signup').close());
   $('#signup').addEventListener('close', () => { $('#signup-to-signin').hidden = true; });
   $('#plans-dialog-close').addEventListener('click', () => $('#plans-dialog').close());
-  $('#addon-cta').addEventListener('click', () => (state.user ? goQuiz({ editing: true, delivery: 'app+letters' }) : goQuiz({ delivery: 'app+letters' })));
+  $('#plans-manage').addEventListener('click', () => goToBilling('/billing/portal', {}).catch((e) => toast(e.message)));
   for (const b of ['#side-profile', '#tab-profile']) $(b).addEventListener('click', () => goQuiz({ editing: true }));
   $('#side-signout').addEventListener('click', signOut);
   $('#gallery-more').addEventListener('click', () => { state.galleryMax += 12; renderGallery(); });
@@ -1318,13 +1390,14 @@ async function init() {
   renderPricing();
   renderHero();
 
-  // Links from emails and invites: ?login=TOKEN, ?confirm=TOKEN
-  // (a new email), ?join=CODE. Strip them from
+  // Links from emails and invites, and returns from Stripe: ?login=TOKEN,
+  // ?confirm=TOKEN (a new email), ?join=CODE, ?billing=success. Strip them from
   // the address bar right away so they don't end up in history or shares.
   const params = new URLSearchParams(location.search);
   const login = params.get('login');
   const confirm = params.get('confirm');
   const join = params.get('join');
+  const billing = params.get('billing');
   if (location.search) history.replaceState(null, '', location.pathname + location.hash);
 
   if (login) {
@@ -1347,6 +1420,7 @@ async function init() {
   if (confirmed) toast(confirmed);
   if (join) openJoin(join);
   else resumePendingJoin();
+  if (billing) await afterBilling(billing);
 }
 
 init().catch(() => toast('Could not reach the server. Check your connection and reload.'));

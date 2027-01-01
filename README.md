@@ -3,10 +3,10 @@
 A subscription that sends you **side quests**: small real-life adventures picked to fit your interests, personality, energy, budget and free time.
 
 - Take the quiz to get a free preview of quests picked for you, no account needed.
-- Subscribe (Wanderer / Explorer / Legend) to get 1, 3 or 5 personalised quests every day.
+- Two plans: Wanderer (free, 1 personalised quest a day) and Explorer ($4.99 a month or $35 a year, 3 a day, group quests).
 - Complete quests to earn XP, build streaks and level up. Paid plans can reroll quests they don't like.
 - Browse quests and hobby ideas by cost, free or paid. Every plan sees all of them.
-- Sign in with a one-time email link. Rate quests 👍/👎, set a weekly goal to bank streak freezes, get a daily reminder by email or push, invite friends to group quests (Legend), and share a quest card.
+- Sign in with a one-time email link. Rate quests 👍/👎, set a weekly goal to bank streak freezes, get a daily reminder by email or push, invite friends to group quests (Explorer), and share a quest card.
 
 ## Architecture
 
@@ -95,6 +95,7 @@ One-time setup:
 1. **Secrets:** run `openssl rand -hex 32` twice and keep the outputs for `EDGE_SECRET` and `CRON_SECRET` (steps 3 and 4).
 2. **Database:** Supabase project → Connect → Session pooler URI (port 5432, not the transaction pooler: startup migrations take an advisory lock). Add `?sslmode=require&uselibpqcompat=true`.
 3. **API:** Render → New → Blueprint → this repo. `render.yaml` defines the service; fill in `EDGE_SECRET`, `CRON_SECRET`, `APP_URL` (the site's address, used in sign-in and invite links), `DATABASE_URL`, `PHOTO_S3_ENDPOINT` (`https://<account-id>.r2.cloudflarestorage.com`), `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` (an R2 API token with Object Read & Write on the `questival-photos` bucket only). Note the service URL, e.g. `https://questival-api.onrender.com`.
+   For payments see [Payments](#payments); leave the `STRIPE_*` values empty for demo mode.
    For email (sign-in links and reminders) add `RESEND_API_KEY` and `MAIL_FROM` (a sender on a domain verified in Resend; the free plan sends 100 a day). For push reminders run `npx web-push generate-vapid-keys` and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` (`mailto:you@…`). Both are optional: without them the matching options are hidden or noted in Settings.
 4. **Site:** GitHub repository secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `API_ORIGIN` (the Render URL), `EDGE_SECRET` and `CRON_SECRET`, then run **Actions → Deploy to Cloudflare**. Or from your machine: `cd cloudflare && npm install && npx wrangler secret put API_ORIGIN && npx wrangler secret put EDGE_SECRET && npx wrangler deploy`.
 
@@ -129,7 +130,7 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | GET | `/api/quests` | Full quest catalogue |
 | GET | `/api/hobbies` | Hobby ideas, free and paid (`budget` is the cost to start) |
 | POST | `/api/recommendations` | Anonymous preview `{ preferences, count }` |
-| POST | `/api/subscriptions` | Subscribe `{ name, email?, plan?, preferences, timeZone? }` (IANA name, default UTC). Starts a session |
+| POST | `/api/subscriptions` | Subscribe `{ name, email?, plan?, preferences, timeZone? }` (IANA name, default UTC). Starts a session. With payments on the account always starts free |
 | POST | `/api/auth/link` | Email a one-time sign-in link `{ email }`. Same answer whether or not the email exists |
 | POST | `/api/auth/verify` | Exchange the link's token for a session `{ token }` |
 | GET | `/api/auth/me` | The signed-in user, or 204 |
@@ -140,7 +141,7 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | POST | `/api/auth/email` | Confirm the new email with the link's token `{ token }` |
 | PUT | `/api/users/:id/settings` | `{ weeklyGoal?, nudge?: { email, push, hour }, location?: { lat, lon } \| null }` |
 | PUT | `/api/users/:id/quests/:questId/feedback` | `{ vote: 1 \| -1 \| 0, reasons? }` |
-| POST | `/api/users/:id/quests/:questId/group` | Start a group quest (Legend), returns the invite link |
+| POST | `/api/users/:id/quests/:questId/group` | Start a group quest (Explorer), returns the invite link |
 | GET | `/api/users/:id/groups` | Group quests you're in |
 | GET | `/api/groups/:code` | Invite preview; members see who's in |
 | POST | `/api/groups/:code/join`, `/api/groups/:code/complete` | Join, complete (`{ note? }`) |
@@ -149,7 +150,11 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | POST | `/api/unsubscribe?token=` | Turn off reminder emails. No session needed, the token is signed |
 | POST | `/api/cron/nudge` | Send due reminders. Needs `x-cron-secret` |
 | PUT | `/api/users/:id/preferences` | Update preferences (re-picks today's quests) |
-| PUT | `/api/users/:id/plan` | Change plan |
+| PUT | `/api/users/:id/plan` | Change plan. With payments on, only back to free, and only without a subscription |
+| POST | `/api/users/:id/billing/checkout` | `{ interval: "month" \| "year" }` → `{ url }` of the Stripe page to buy Explorer, or to switch between monthly and yearly |
+| POST | `/api/users/:id/billing/portal` | `{ cancel? }` → `{ url }` of the Stripe customer portal |
+| GET | `/api/users/:id/billing` | Profile read straight from the database, polled after a payment |
+| POST | `/api/billing/webhook` | Stripe events. Needs a valid `Stripe-Signature` |
 | PUT | `/api/users/:id/timezone` | Change time zone `{ timeZone }`, once every 7 days |
 | GET | `/api/users/:id/quests/today` | Today's personalised quests |
 | POST | `/api/users/:id/quests/reroll` | Reroll unfinished quests (paid plans) |
@@ -173,12 +178,12 @@ Every `/api/users/:id/...` route needs the session of that user: 401 without one
 4. **Diversity**: at most one quest per category until the list is full.
 5. **Templates**: 24 of the 99 base quests are templates with a variable, for example "Cook a dish from {country}" with 15 countries. With 8 seasonal quests they make 275 (`server/src/data/quests.js`). Variants count as different quests, but a list holds at most one variant of a template, the same template doesn't come back within 3 days, and a reroll skips the siblings of what it replaces.
 6. **Feedback**: a 👎 quest never comes back. Its reasons steer the rest: "Too pricey" lowers quests at that budget or above, "Takes too long" and "Too far out of my comfort zone" do the same for time and boldness, "Not my vibe" lowers the category. 👍 raises the template and category.
-7. **Weather and season**: with a rough location (rounded to 0.1°, about 10 km), today's forecast from [Open-Meteo](https://open-meteo.com) (free, no key) pushes outdoor quests down on wet or cold days and up on nice ones. Seasons are meteorological and flip south of the equator. Eight seasonal quests only appear in their season; Legend sees them a week early.
+7. **Weather and season**: with a rough location (rounded to 0.1°, about 10 km), today's forecast from [Open-Meteo](https://open-meteo.com) (free, no key) pushes outdoor quests down on wet or cold days and up on nice ones. Seasons are meteorological and flip south of the equator. Eight seasonal quests only appear in their season; Explorer sees them a week early.
 8. **Repeats**: quests the user has never done come first. Once those run out, quests done 60+ days ago come back, then 21+, then 7+. A quest never repeats within 7 days.
 
 ## Capacity and plan warnings
 
-`dailyCapacity(prefs)` in the engine estimates how many quests a day a profile can sustain once new quests run out: a single quest can come back every 7 days, a template every 3. In a 60-day simulation it was within 0.1 a day of what a Legend user actually got. The sign-up and plan dialogs warn when a plan promises more quests a day than this. `test/catalogue.test.js` fails if any combination of quiz answers can't sustain 1 a day, or if a 15-minute profile fits fewer than 20 base quests.
+`dailyCapacity(prefs)` in the engine estimates how many quests a day a profile can sustain once new quests run out: a single quest can come back every 7 days, a template every 3. In a 60-day simulation it was within 0.1 a day of what a user with 5 quests a day actually got. The sign-up and plan dialogs warn when a plan promises more quests a day than this. `test/catalogue.test.js` fails if any combination of quiz answers can't sustain 1 a day, or if a 15-minute profile fits fewer than 20 base quests.
 
 ## Photos
 
@@ -197,7 +202,7 @@ A photo can be added when a quest is completed, or later the same day. `server/s
 
 - A user's day is their local calendar date (`users.time_zone`), so quests drop and streaks roll over at their midnight. The time zone can change once every 7 days, otherwise switching between UTC+14 and UTC-12 would give two days of quests at once.
 - The plan's daily quest limit is enforced when a quest is completed, in the same transaction that locks the user row.
-- Explorer and Legend have streak protection: one missed day per 7 days doesn't break the streak. The API returns the current streak, which is 0 once a day is missed without cover.
+- Explorer has streak protection: one missed day per 7 days doesn't break the streak. The API returns the current streak, which is 0 once a day is missed without cover.
 - Everyone sets a weekly goal (1–7 days, default 3; weeks run Monday to Sunday). Reaching it banks a streak freeze, once a week, up to 2. A freeze covers one missed day, after the plan's weekly cover.
 
 ## Sign-in
@@ -212,7 +217,7 @@ Accounts made before sign-in existed were identified by an id in the browser. Th
 
 ### Deleting an account
 
-Settings → Delete account, or `DELETE /api/users/:id`. It removes the photos (everything under the user's folder, on disk or in S3/R2), then the user row. Completions, daily lists, sessions, sign-in and email links, feedback, group memberships and push subscriptions cascade. If photo storage is down the account stays, so the user can try again. Cached copies are cleared and a marker in the cache makes every request with an old cookie fail from that moment.
+Settings → Delete account, or `DELETE /api/users/:id`. It cancels the Stripe subscription at once (no refund) and deletes the Stripe customer, removes the photos (everything under the user's folder, on disk or in S3/R2), then the user row. Completions, daily lists, sessions, sign-in and email links, feedback, group memberships and push subscriptions cascade. If Stripe or photo storage is down the account stays, so the user can try again. Cached copies are cleared and a marker in the cache makes every request with an old cookie fail from that moment.
 
 Group quests the user started stay for the other members, with no owner: invites then say "A friend". A group with nobody else in it is deleted.
 
@@ -226,9 +231,39 @@ Each opted-in user gets one reminder a day, by email, push or both, within 4 hou
 - The link's token is the user id plus an HMAC keyed with `CRON_SECRET`. It doesn't expire, but changing `CRON_SECRET` breaks the links in emails already sent.
 - On Render's free plan a one-click POST can arrive while the API is asleep. Waking takes about a minute, and a mail app may give up before that.
 
+## Payments
+
+Paid plans are Stripe subscriptions ([`server/src/billing.js`](server/src/billing.js)). Without the `STRIPE_*` variables the app is in demo mode: Explorer is free. With only some of them set, the server refuses to start.
+
+| Variable | Value |
+| --- | --- |
+| `STRIPE_SECRET_KEY` | `sk_test_...` in a sandbox, `sk_live_...` for real payments |
+| `STRIPE_WEBHOOK_SECRET` | `whsec_...` of the webhook endpoint |
+| `STRIPE_PRICE_MONTHLY`, `STRIPE_PRICE_YEARLY` | `price_...` ids |
+
+`APP_URL` must be the site's real address: Stripe sends people back to it.
+
+Set up (start in a Stripe sandbox, then repeat for live):
+
+1. Check that Stripe [opens accounts in your country](https://stripe.com/global).
+2. Create one product, Explorer, with two recurring prices: $4.99 monthly and $35 yearly. The amounts shown on the site come from `PLANS` in `server/src/engine/recommend.js`, so keep the two equal.
+3. Add a webhook endpoint at `https://<your site>/api/billing/webhook` (the site, not the Render address, which refuses requests that skip the Worker). Events: `checkout.session.completed`, `customer.subscription.created`, `.updated`, `.deleted`, `.paused`, `.resumed`, `invoice.paid`, `invoice.payment_failed`.
+4. In the customer portal settings, turn on cancelling and switching plans, and add both prices to the switch list. Save once even if you change nothing: the portal doesn't open before that.
+5. Set the four variables and deploy. Test with card `4242 4242 4242 4242`. Locally, `stripe listen --forward-to localhost:3000/api/billing/webhook` prints a webhook secret to use.
+
+How it behaves:
+
+- Only the webhook gives a paid plan. Each event makes the API ask Stripe for the customer's current subscriptions, so late, repeated or out-of-order events can't set a wrong plan. Handled event ids are kept for 30 days.
+- Cancelling in the portal keeps the plan until Stripe ends the subscription (by default, the end of the paid month or year), then the user is on free.
+- A failed renewal puts the user on free at once. The plan comes back when Stripe's retry or a new card succeeds.
+- To change a price: create the new price in Stripe, put its id first and keep the old one (`STRIPE_PRICE_YEARLY=price_new,price_old`), then update the amount in `PLANS`. People on the old price keep their plan. An active subscription with an unlisted price makes the webhook fail (visible in Stripe) instead of dropping the user to free.
+- There used to be a second paid plan, Legend. The startup migration moves its users to Explorer, and the API reads `legend` as `explorer`.
+- Users who picked the paid plan in demo mode keep it, free, after payments are turned on. To end that: `UPDATE users SET plan = 'free' WHERE plan <> 'free' AND billing_status IS NULL;`
+- A sleeping Render instance can miss the first delivery of an event. Stripe retries for up to 3 days (three times over a few hours in a sandbox).
+
 ## Group quests and share cards
 
-A Legend user can turn any non-solo quest on today's list into a group quest and share its invite link. Anyone with the link can join, free plans included, for two days after the quest's day, up to 8 people. Members see who else is in and who has finished, and get +10 XP for completing it while the group has at least two people. A friend's group completion doesn't use their own daily quest.
+An Explorer user can turn any non-solo quest on today's list into a group quest and share its invite link. Anyone with the link can join, free plans included, for two days after the quest's day, up to 8 people. Members see who else is in and who has finished, and get +10 XP for completing it while the group has at least two people. A friend's group completion doesn't use their own daily quest.
 
 The share card is drawn on a canvas in the browser (quest, photo, XP, streak, level) and shared with the Web Share API or downloaded. Nothing is uploaded or made public.
 
@@ -236,6 +271,6 @@ Each card explains why it was picked, for example "You're into food" or "Fits yo
 
 ## Roadmap / known gaps
 
-- **Payments**: changing plan is free in demo mode. Wire up Stripe Checkout and a webhook in `service.changePlan`.
+- **Payments**: a refund or dispute in Stripe doesn't end the subscription; cancel it there too.
 - **Reminders**: one hourly pass over all opted-in users; batch it or move it to a queue past a few thousand.
 - **Catalogue**: move quests to Postgres with an admin UI.

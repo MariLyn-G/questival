@@ -78,7 +78,7 @@ test('only the signed-in owner can delete an account', async () => {
 
 test('deleting removes the user, every dependent row, photos and all sessions', async () => {
   const email = address('bye');
-  const user = await subscribe({ email, plan: 'legend' });
+  const user = await subscribe({ email, plan: 'explorer' });
   const cookie = inject.cookieFor(user.id);
   // A second device.
   await raw('POST', '/api/auth/link', { email });
@@ -137,7 +137,7 @@ test('a request that was already running cannot revive a deleted account', async
 });
 
 test('a group outlives the account that started it', async () => {
-  const host = await subscribe({ name: 'Hostname', plan: 'legend' });
+  const host = await subscribe({ name: 'Hostname', plan: 'explorer' });
   const friend = await subscribe({ name: 'Friend' });
   const second = await subscribe({ name: 'Second' });
   const group = await hostGroup(host);
@@ -159,7 +159,7 @@ test('a group outlives the account that started it', async () => {
 });
 
 test('members who delete at the same moment leave no empty group behind', async () => {
-  const host = await subscribe({ plan: 'legend' });
+  const host = await subscribe({ plan: 'explorer' });
   const friend = await subscribe();
   const group = await hostGroup(host);
   await call('POST', `/api/groups/${group.code}/join`, undefined, friend.id);

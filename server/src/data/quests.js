@@ -20,7 +20,7 @@ const q = (id, category, title, description, o) => ({
   social: o.social ?? 'either',
   setting: o.setting ?? 'either',
   xp: o.xp ?? 10 * ((o.boldness ?? 1) + (o.energy ?? 1)),
-  // Seasonal quests are only picked in these seasons (Legend: a week early).
+  // Seasonal quests are only picked in these seasons (Explorer: a week early).
   ...(o.seasons ? { seasons: o.seasons } : {}),
 });
 
@@ -334,7 +334,7 @@ const TEMPLATES = {
   },
 };
 
-// Seasonal quests: picked only in their season, a week early on Legend.
+// Seasonal quests: picked only in their season, a week early on Explorer.
 // Seasons are meteorological and flip south of the equator.
 BASE.push(
   q('sea-win-01', 'food', 'Make a hot drink from scratch', 'Make hot chocolate, mulled cider or spiced tea from real ingredients, no packets. Drink it somewhere with a view of the cold.', { energy: 1, budget: 1, minutes: 30, setting: 'indoor', tags: ['cooking', 'calm'], seasons: ['winter'] }),

@@ -106,15 +106,18 @@ test('repeated quests explain themselves', async () => {
 
 test('a list never holds two variants of one template, and rerolls skip siblings', async () => {
   at('2026-12-02T12:00:00Z');
-  const user = await subscribe({ plan: 'legend', preferences: { interests: ['food', 'learning', 'creative'], budget: 2, minutes: 1440 } });
-  let t = (await today(user.id)).body;
-  for (let r = 0; r <= 10; r++) {
-    const templates = t.quests.map((q) => templateOf(q.id));
-    assert.equal(new Set(templates).size, templates.length, `duplicate template in ${templates}`);
-    if (r === 10) break;
-    const next = (await call('POST', `/api/users/${user.id}/quests/reroll`)).body;
-    for (const q of next.quests) assert.ok(!templates.includes(templateOf(q.id)), `reroll brought back a sibling of ${q.id}`);
-    t = next;
+  const user = await subscribe({ plan: 'explorer', preferences: { interests: ['food', 'learning', 'creative'], budget: 2, minutes: 1440 } });
+  for (let day = 0; day < 4; day++) {
+    let t = (await today(user.id)).body;
+    for (let r = 0; r <= 3; r++) { // Explorer has 3 rerolls a day
+      const templates = t.quests.map((q) => templateOf(q.id));
+      assert.equal(new Set(templates).size, templates.length, `duplicate template in ${templates}`);
+      if (r === 3) break;
+      const next = (await call('POST', `/api/users/${user.id}/quests/reroll`)).body;
+      for (const q of next.quests) assert.ok(!templates.includes(templateOf(q.id)), `reroll brought back a sibling of ${q.id}`);
+      t = next;
+    }
+    addDays(1);
   }
 });
 
