@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import { CATALOGUE, CATEGORIES, QUESTS, TEMPLATE_COUNT } from '../data/quests.js';
+import { HOBBIES } from '../data/hobbies.js';
 import { DELIVERY, FEEDBACK_REASONS, TRAITS } from '../engine/recommend.js';
 import multipart from '@fastify/multipart';
 import { EmailTakenError } from '../store/db.js';
@@ -92,6 +93,11 @@ export default async function api(app, { service, secureCookies = false, cronSec
     return CATALOGUE;
   });
 
+  app.get('/hobbies', async (req, reply) => {
+    reply.header('cache-control', 'public, max-age=300');
+    return HOBBIES;
+  });
+
   app.post('/recommendations', {
     schema: {
       body: {
@@ -119,6 +125,7 @@ export default async function api(app, { service, secureCookies = false, cronSec
           plan: planId,
           preferences,
           timeZone: { type: 'string', minLength: 1, maxLength: 64 },
+          invite: { type: 'string', maxLength: 64 }, // code of the group invite that brought them here
         },
       },
     },
@@ -348,6 +355,12 @@ export default async function api(app, { service, secureCookies = false, cronSec
     async (req) => service.shareCrewPhoto(req.params.crewId, req.params.code, req.userId));
   app.delete('/crews/:crewId/album/:code', { schema: crewRoute({ code: groupCode }), preHandler: signedIn },
     async (req) => service.unshareCrewPhoto(req.params.crewId, req.params.code, req.userId));
+
+  // ---------- statistics ----------
+  app.get('/stats/retention', { preHandler: signedIn }, async (req, reply) => {
+    reply.header('cache-control', 'no-store');
+    return service.retention(readCookie(req, SESSION_COOKIE), req.userId);
+  });
 
   // ---------- reminders ----------
   app.post('/users/:id/push', {

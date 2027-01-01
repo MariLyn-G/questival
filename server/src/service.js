@@ -7,6 +7,7 @@ import { processPhoto } from './store/photos.js';
 import { buttonEmail } from './notify.js';
 import { BILLING_EVENTS } from './billing.js';
 import { EmailTakenError, GROUP_OPEN_DAYS } from './store/db.js';
+import { buildRetention, retentionSince } from './retention.js';
 import {
   FEEDBACK_REASONS, PLANS, addDays, buildTaste, currentPlanId, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart,
   normalisePreferences, recommend, seasonContext, todayKey, weekStart, weeklyStreak,
@@ -54,6 +55,7 @@ export function createService({
   weather = null, // (lat, lon, day) -> description or null
   billing = null, // Stripe (billing.js); null means demo mode, where plans are free to change
   appUrl = 'http://localhost:3000',
+  ownerEmail = null, // whose account may see the statistics
   unsubscribeSecret = null, // signs unsubscribe links; reminder emails need it
   log = console,
 }) {
@@ -176,10 +178,11 @@ export function createService({
     }
   }
 
-  async function startSession(userId) {
+  /** `linkEmail`: the address whose sign-in link was opened, if that is what started it. */
+  async function startSession(userId, linkEmail = null) {
     const token = newToken();
     const expiresAt = new Date(now().getTime() + SESSION_DAYS * 86_400_000).toISOString();
-    await db.createSession(hashToken(token), userId, expiresAt);
+    await db.createSession(hashToken(token), userId, expiresAt, linkEmail);
     return { token, maxAge: SESSION_DAYS * 86_400 };
   }
 
@@ -416,11 +419,13 @@ export function createService({
     },
 
     // ---------- sign-in ----------
-    async subscribe({ name, email, preferences, plan: wanted = 'free', timeZone = 'UTC' }) {
+    async subscribe({ name, email, preferences, plan: wanted = 'free', timeZone = 'UTC', invite = null }) {
       const plan = currentPlanId(wanted);
       if (!PLANS[plan]) throw new HttpError(400, 'Unknown plan');
       if (!isValidTimeZone(timeZone)) throw new HttpError(400, 'Unknown time zone');
-      const user = await db.createUser({ name, email: normEmail(email), timeZone, preferences: normalisePreferences(preferences) });
+      // A code that no longer works must not stop anyone from signing up.
+      const invited = Boolean(invite && ((await db.getGroupByCode(invite)) ?? (await db.getCrewByCode(invite))));
+      const user = await db.createUser({ name, email: normEmail(email), timeZone, preferences: normalisePreferences(preferences), invited });
       // With payments on everyone starts free; Checkout and the webhook do the rest.
       const withPlan = plan === 'free' || billing ? user : await db.updateUser(user.id, { plan });
       return { user: await present(await writeUser(withPlan)), session: await startSession(user.id) };
@@ -450,7 +455,8 @@ export function createService({
     async verifyLoginLink(token) {
       const userId = await db.consumeLoginToken(hashToken(token), now());
       if (!userId) throw new HttpError(400, 'That sign-in link has expired or was already used. Ask for a new one.');
-      return { user: await present(await loadUser(userId)), session: await startSession(userId) };
+      const user = await loadUser(userId);
+      return { user: await present(user), session: await startSession(userId, user.email) };
     },
 
     /** The user id a session token belongs to, or null. */
@@ -465,6 +471,23 @@ export function createService({
         await cache.set(sessionKey(hash), userId, USER_TTL);
       }
       return (await cache.get(goneKey(userId))) ? null : userId;
+    },
+
+    // ---------- statistics ----------
+    /**
+     * Weekly retention, for the owner only. Having the owner's email on the
+     * account isn't enough, because sign-up doesn't check that an address
+     * belongs to whoever typed it. The session itself must come from a link
+     * sent to that address. The owner's own account is left out of the numbers.
+     */
+    async retention(token, userId) {
+      const owner = normEmail(ownerEmail);
+      if (!owner) throw new HttpError(503, 'Statistics are off. Set OWNER_EMAIL on the API server to turn them on.');
+      const [session, user] = await Promise.all([db.getSession(hashToken(token)), db.getUser(userId)]);
+      if (session?.linkEmail !== owner || user?.email !== owner) {
+        throw new HttpError(403, 'Only the owner can see this. If that\'s you, sign in again with the link we email you.');
+      }
+      return buildRetention(await db.listRetention(retentionSince(now()), userId), now());
     },
 
     async logout(token) {

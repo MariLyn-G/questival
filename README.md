@@ -5,6 +5,7 @@ A subscription that sends you **side quests**: small real-life adventures picked
 - Take the quiz to get a free preview of quests picked for you, no account needed.
 - Two plans: Wanderer (free, 1 personalised quest a day) and Explorer ($4.99 a month or $35 a year, 3 a day, crews).
 - Complete quests to earn XP, build streaks and level up. Paid plans can reroll quests they don't like.
+- Browse quests and hobby ideas by cost, free or paid. Every plan sees all of them.
 - Sign in with a one-time email link. Rate quests 👍/👎, set a weekly goal to bank streak freezes, get a daily reminder by email or push, invite friends to group quests, keep a crew going with a shared streak and photo album (Explorer), and share a quest card.
 
 ## Architecture
@@ -127,8 +128,9 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | GET | `/api/meta` | Interest categories and personality traits |
 | GET | `/api/plans` | Subscription plans |
 | GET | `/api/quests` | Full quest catalogue |
+| GET | `/api/hobbies` | Hobby ideas, free and paid (`budget` is the cost to start) |
 | POST | `/api/recommendations` | Anonymous preview `{ preferences, count }` |
-| POST | `/api/subscriptions` | Subscribe `{ name, email?, plan?, preferences, timeZone? }` (IANA name, default UTC). Starts a session. With payments on the account always starts free |
+| POST | `/api/subscriptions` | Subscribe `{ name, email?, plan?, preferences, timeZone?, invite? }` (IANA name, default UTC; `invite` is the group code that brought them). Starts a session. With payments on the account always starts free |
 | POST | `/api/auth/link` | Email a one-time sign-in link `{ email }`. Same answer whether or not the email exists |
 | POST | `/api/auth/verify` | Exchange the link's token for a session `{ token }` |
 | GET | `/api/auth/me` | The signed-in user, or 204 |
@@ -154,6 +156,7 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | POST, DELETE | `/api/users/:id/push` | Save or remove a web push subscription |
 | GET | `/api/unsubscribe?token=` | Page that asks before turning off reminder emails. Changes nothing |
 | POST | `/api/unsubscribe?token=` | Turn off reminder emails. No session needed, the token is signed |
+| GET | `/api/stats/retention` | Weekly retention. Only for `OWNER_EMAIL`, signed in by emailed link |
 | POST | `/api/cron/nudge` | Send due reminders. Needs `x-cron-secret` |
 | PUT | `/api/users/:id/preferences` | Update preferences (re-picks today's quests) |
 | PUT | `/api/users/:id/plan` | Change plan. With payments on, only back to free, and only without a subscription |
@@ -284,6 +287,16 @@ A crew is a group of up to 8 people that keeps going. Each crew quest is a `ques
 The share card is drawn on a canvas in the browser (quest, photo, XP, streak, level) and shared with the Web Share API or downloaded. Nothing is uploaded or made public.
 
 Each card explains why it was picked, for example "You're into food" or "Fits your curious side".
+
+## Weekly retention
+
+`/stats.html` shows, per sign-up week, how many people completed a quest in each of their following weeks and how many signed up after opening a group invite. The numbers come from the `users` and `completions` tables ([`server/src/retention.js`](server/src/retention.js)); there is no outside analytics service.
+
+Set `OWNER_EMAIL` on the API server to the email of your own account, then sign in with the emailed link. A session from sign-up is refused even with the right address, because sign-up doesn't check that the address is yours. Without `OWNER_EMAIL` the statistics are off.
+
+- A person's week 1 is their sign-up day and the next 6 days, in their time zone. Rows are calendar weeks, Monday to Sunday.
+- The owner's account is left out. Deleted accounts disappear from past weeks too, so retention looks better than it was if unhappy people delete theirs.
+- An invite counts when the person signs up in the browser where they opened it. Sign-ups from before this was added count as not invited.
 
 ## Roadmap / known gaps
 

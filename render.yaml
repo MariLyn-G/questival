@@ -23,6 +23,8 @@ services:
         sync: false
       - key: APP_URL # the site's address, used in sign-in and invite links
         sync: false
+      - key: OWNER_EMAIL # the account that may see /stats.html (weekly retention)
+        sync: false
       # Optional: email (sign-in links, reminders) and push reminders.
       - key: RESEND_API_KEY
         sync: false
