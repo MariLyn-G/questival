@@ -99,7 +99,13 @@ One-time setup:
 
 The Worker has an hourly cron trigger (`wrangler.jsonc`). It wakes the API and calls `POST /api/cron/nudge` with `CRON_SECRET`, which sends each opted-in user one reminder a day, in the first hours after the time they picked. The Worker refuses `/api/cron/*` from browsers. The response counts deliveries: `{ checked, sent, failed }`.
 
-Render deploys are manual (`autoDeploy: false`): Render dashboard → questival-api → Manual Deploy.
+Deploys are automatic, so merging to `main` is the release:
+
+1. The tests run on `main`. If they fail, nothing is deployed.
+2. Render deploys the API (`autoDeployTrigger: checksPass` in `render.yaml`). Database changes run when it starts.
+3. When Render reports the API live, **Deploy to Cloudflare** deploys the site from the same commit. If the API deploy fails, the site stays as it was.
+
+For a short time the old site talks to the new API, so an API change must still work with the previous site. To deploy by hand: Render dashboard → questival-api → Manual Deploy (the site follows), or **Actions → Deploy to Cloudflare** for the site alone. To pause automatic deploys, set Auto-Deploy to Off in the Render service settings, and `autoDeployTrigger: off` in `render.yaml` so a later sync doesn't turn it back on.
 
 ### Load test
 
