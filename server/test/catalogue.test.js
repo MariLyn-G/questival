@@ -5,7 +5,8 @@ import { buildApp } from '../src/app.js';
 import { createDb } from '../src/store/db.js';
 import { createCache } from '../src/store/cache.js';
 import { sessionInject } from './sessions.js';
-import { QUESTS } from '../src/data/quests.js';
+import { CATALOGUE, CATEGORIES, QUESTS } from '../src/data/quests.js';
+import { HOBBIES } from '../src/data/hobbies.js';
 import { dailyCapacity, normalisePreferences } from '../src/engine/recommend.js';
 
 // The answers the quiz actually offers.
@@ -39,6 +40,32 @@ test('15-minute profiles have real choice', () => {
 test('quest ids are unique and text has no unfilled template variables', () => {
   assert.equal(new Set(QUESTS.map((q) => q.id)).size, QUESTS.length);
   for (const q of QUESTS) assert.doesNotMatch(`${q.title} ${q.description}`, /[{}]/, q.id);
+});
+
+test('every category has quests at every cost level, and free and paid hobbies', () => {
+  for (const c of CATEGORIES) {
+    for (const budget of [0, 1, 2]) assert.ok(CATALOGUE.some((q) => q.category === c && q.budget === budget), `no ${c} quest at budget ${budget}`);
+    assert.ok(HOBBIES.some((h) => h.category === c && h.budget === 0), `no free ${c} hobby`);
+    assert.ok(HOBBIES.some((h) => h.category === c && h.budget > 0), `no paid ${c} hobby`);
+  }
+});
+
+test('hobby ideas are complete and open to visitors without an account', async () => {
+  const app = await buildApp({ logger: false, rateLimitMax: 0, serveStatic: false, db: createDb(null), cache: createCache(null) });
+  try {
+    const res = await app.inject({ method: 'GET', url: '/api/hobbies' });
+    assert.equal(res.statusCode, 200);
+    const list = res.json();
+    assert.equal(list.length, HOBBIES.length);
+    assert.equal(new Set(list.map((h) => h.id)).size, list.length);
+    for (const h of list) {
+      assert.ok(CATEGORIES.includes(h.category), h.id);
+      assert.ok([0, 1, 2].includes(h.budget), h.id);
+      assert.ok(h.title && h.why && h.firstStep && h.hours > 0, h.id);
+    }
+  } finally {
+    await app.close();
+  }
 });
 
 test('the capacity estimate matches what a Legend user actually gets', async () => {

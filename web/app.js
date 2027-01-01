@@ -20,6 +20,7 @@ const CAT = {
   wellness: { label: 'Wellness', color: '#8BE8FF', dark: '#00668A', klass: 'The Sage' },
 };
 const COST = ['Free', 'Budget $', 'Budget $$'];
+const HOBBY_COST = ['Free to start', '$ to start', '$$ to start'];
 const WHO = { solo: 'Solo', group: 'Group', either: 'Solo or group' };
 const TIMES = [{ label: '15 min', v: 15 }, { label: '1 hr', v: 60 }, { label: 'Half day', v: 240 }, { label: 'Full day', v: 720 }];
 const BUDGETS = [{ label: 'Free only', v: 0 }, { label: '$', v: 1 }, { label: '$$', v: 2 }];
@@ -38,7 +39,8 @@ const PILL_COLORS = { time: '#B9A8FF', budget: '#FFD23F', bold: '#8BE8FF', energ
 
 const state = {
   meta: null, plans: [], catalog: [], user: null, today: null, history: [],
-  pendingPlan: 'free', editing: false, featuredId: null, filter: 'all', timer: null, groups: [], reasonsOpen: null,
+  pendingPlan: 'free', editing: false, featuredId: null, filter: 'all', cost: 'all', galleryMax: 6,
+  hobbies: [], hobbyCost: 'all', hobbyMax: 6, dashHobbyCost: 'all', dashHobbyPage: 0, timer: null, groups: [], reasonsOpen: null,
   quiz: { interests: new Set(['urban', 'food']), social: 40, minutes: 60, budget: 1, boldness: 2, energy: 2, delivery: 'app', touched: new Set() },
 };
 
@@ -135,25 +137,42 @@ async function renderHero() {
   } catch { /* the static example stays */ }
 }
 
+// Free or paid here is what the activity costs to do, not which plan you need.
+const COST_FILTERS = [['all', 'Any cost'], ['free', 'Free'], ['paid', 'Paid']];
+const costFits = (x, f) => f === 'all' || (f === 'free') === (x.budget === 0);
+function costFilters(box, current, onPick, allLabel = 'Any cost') {
+  // Re-rendering replaces the buttons, so hand focus back to the picked one.
+  const refocus = box.contains(document.activeElement);
+  box.replaceChildren(...COST_FILTERS.map(([id, label]) => el('button', {
+    type: 'button', class: 'filter', 'aria-pressed': String(current === id), text: id === 'all' ? allLabel : label,
+    onclick: () => onPick(id),
+  })));
+  if (refocus) box.querySelector('[aria-pressed="true"]').focus();
+}
+
 function renderGallery() {
+  costFilters($('#gallery-cost'), state.cost, (id) => { state.cost = id; state.galleryMax = 6; renderGallery(); });
   const filters = ['all', ...state.meta.categories];
   $('#gallery-filters').replaceChildren(...filters.map((f) => el('button', {
     type: 'button', class: 'filter', 'aria-pressed': String(state.filter === f),
     text: f === 'all' ? 'All' : cat(f).label,
-    onclick: () => { state.filter = f; renderGallery(); },
+    onclick: () => { state.filter = f; state.galleryMax = 6; renderGallery(); },
   })));
 
+  const pool = state.catalog.filter((q) => costFits(q, state.cost));
   let list;
   if (state.filter === 'all') {
     // One quest per category, rotating daily so the page changes.
     const seed = Number(utcDay().replaceAll('-', '')) % 7;
     list = state.meta.categories.map((c) => {
-      const inCat = state.catalog.filter((q) => q.category === c);
+      const inCat = pool.filter((q) => q.category === c);
       return inCat[seed % inCat.length];
-    }).slice(0, 6);
+    }).filter(Boolean);
   } else {
-    list = state.catalog.filter((q) => q.category === state.filter).slice(0, 6);
+    list = pool.filter((q) => q.category === state.filter);
   }
+  $('#gallery-more').hidden = list.length <= state.galleryMax;
+  list = list.slice(0, state.galleryMax);
 
   $('#gallery').replaceChildren(...list.map((q) => el('article', { class: 'q-tile tilt' },
     el('div', { class: 'q-tile-art', vars: { '--cat': cat(q.category).color } },
@@ -165,6 +184,47 @@ function renderGallery() {
       el('div', { class: 'q-tile-foot' },
         el('span', { class: 'xp-text', text: `+${q.xp} XP` }),
         el('button', { type: 'button', class: 'go-btn', 'aria-label': `Get quests like "${q.title}"`, onclick: () => goQuiz({ interest: q.category }) }, icon('i-arrow')))))));
+}
+
+function hobbyCard(h) {
+  return el('article', { class: 'hobby-card', vars: { '--cat': cat(h.category).color } },
+    el('div', { class: 'hobby-top' }, el('span', { class: 'cat-pill', text: cat(h.category).label }),
+      el('span', { class: `chip${h.budget === 0 ? ' free' : ''}`, text: HOBBY_COST[h.budget] })),
+    el('h3', { text: h.title }),
+    el('p', { text: h.why }),
+    el('div', { class: 'hobby-step' }, el('strong', { text: 'First step' }), h.firstStep),
+    el('div', { class: 'chips' }, el('span', { class: 'chip', text: `About ${h.hours} hr a week` })));
+}
+
+// One from each category in turn, so the first screen isn't all adventure.
+function mixCategories(list) {
+  const seen = new Map();
+  return list.map((h) => { const n = seen.get(h.category) ?? 0; seen.set(h.category, n + 1); return [n, h]; })
+    .sort((a, b) => a[0] - b[0]).map(([, h]) => h);
+}
+
+function renderHobbies() {
+  $('#hobbies').hidden = state.hobbies.length === 0;
+  costFilters($('#hobby-cost'), state.hobbyCost, (id) => { state.hobbyCost = id; state.hobbyMax = 6; renderHobbies(); });
+  const list = mixCategories(state.hobbies.filter((h) => costFits(h, state.hobbyCost)));
+  $('#hobby-grid').replaceChildren(...list.slice(0, state.hobbyMax).map(hobbyCard));
+  $('#hobby-more').hidden = list.length <= state.hobbyMax;
+}
+
+// Three at a time, the user's interests first. "For me" stays within the
+// budget from the quiz; Free and Paid show everything of that kind.
+const DASH_HOBBIES = 3;
+function renderDashHobbies() {
+  $('#dash-hobbies').hidden = state.hobbies.length === 0;
+  if (!state.hobbies.length) return;
+  const { interests, budget } = state.user.preferences;
+  const cost = state.dashHobbyCost;
+  costFilters($('#dash-hobby-cost'), cost, (id) => { state.dashHobbyCost = id; state.dashHobbyPage = 0; renderDashHobbies(); }, 'For me');
+  const fits = mixCategories(state.hobbies.filter((h) => (cost === 'all' ? h.budget <= budget : costFits(h, cost))));
+  const list = [...fits.filter((h) => interests.includes(h.category)), ...fits.filter((h) => !interests.includes(h.category))];
+  const start = (state.dashHobbyPage * DASH_HOBBIES) % list.length;
+  // Wraps around, so the last page is full too.
+  $('#dash-hobby-grid').replaceChildren(...[0, 1, 2].map((i) => hobbyCard(list[(start + i) % list.length])));
 }
 
 function planFeatures(p) {
@@ -444,6 +504,7 @@ function renderDashboard() {
   renderDrop(plan);
   renderDeck(plan);
   renderBadges();
+  renderDashHobbies();
   renderGroups();
   renderLog();
 }
@@ -1232,6 +1293,9 @@ function wire() {
   $('#addon-cta').addEventListener('click', () => (state.user ? goQuiz({ editing: true, delivery: 'app+letters' }) : goQuiz({ delivery: 'app+letters' })));
   for (const b of ['#side-profile', '#tab-profile']) $(b).addEventListener('click', () => goQuiz({ editing: true }));
   $('#side-signout').addEventListener('click', signOut);
+  $('#gallery-more').addEventListener('click', () => { state.galleryMax += 12; renderGallery(); });
+  $('#hobby-more').addEventListener('click', () => { state.hobbyMax += 12; renderHobbies(); });
+  $('#dash-hobby-more').addEventListener('click', () => { state.dashHobbyPage += 1; renderDashHobbies(); });
   $('#plan-change').addEventListener('click', openPlans);
   $('#promo-btn').addEventListener('click', openPlans);
   for (const link of $$('.side-link[href], .tab[href]')) {
@@ -1244,9 +1308,13 @@ function wire() {
 
 async function init() {
   wire();
-  [state.meta, state.plans, state.catalog] = await Promise.all([api('/meta'), api('/plans'), api('/quests')]);
+  [state.meta, state.plans, state.catalog, state.hobbies] = await Promise.all([
+    api('/meta'), api('/plans'), api('/quests'),
+    api('/hobbies').catch(() => []), // an extra: the page works without it
+  ]);
   renderMarquee();
   renderGallery();
+  renderHobbies();
   renderPricing();
   renderHero();
 
