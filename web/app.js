@@ -1293,8 +1293,8 @@ function wire() {
   $('#addon-cta').addEventListener('click', () => (state.user ? goQuiz({ editing: true, delivery: 'app+letters' }) : goQuiz({ delivery: 'app+letters' })));
   for (const b of ['#side-profile', '#tab-profile']) $(b).addEventListener('click', () => goQuiz({ editing: true }));
   $('#side-signout').addEventListener('click', signOut);
-  $('#gallery-more').addEventListener('click', () => { state.galleryMax = Infinity; renderGallery(); });
-  $('#hobby-more').addEventListener('click', () => { state.hobbyMax = Infinity; renderHobbies(); });
+  $('#gallery-more').addEventListener('click', () => { state.galleryMax += 12; renderGallery(); });
+  $('#hobby-more').addEventListener('click', () => { state.hobbyMax += 12; renderHobbies(); });
   $('#dash-hobby-more').addEventListener('click', () => { state.dashHobbyPage += 1; renderDashHobbies(); });
   $('#plan-change').addEventListener('click', openPlans);
   $('#promo-btn').addEventListener('click', openPlans);
