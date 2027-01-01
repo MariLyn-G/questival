@@ -20,7 +20,7 @@ export const TRAITS = {
 // `together`: unlocks crews (ongoing groups). One member with it is enough.
 export const PLANS = {
   free: { id: 'free', name: 'Wanderer', priceMonthly: 0, priceYearly: 0, questsPerDay: 1, rerollsPerDay: 0, streakProtection: false, earlySeasonal: false, together: false },
-  // The prices are only shown; what people pay is set in Stripe (README, Payments).
+  // The prices are only shown; what people pay is set in Paddle (README, Payments).
   explorer: { id: 'explorer', name: 'Explorer', priceMonthly: 4.99, priceYearly: 35, questsPerDay: 3, rerollsPerDay: 3, streakProtection: true, earlySeasonal: true, together: true },
 };
 

@@ -5,7 +5,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import { QUEST_BY_ID } from './data/quests.js';
 import { processPhoto } from './store/photos.js';
 import { buttonEmail } from './notify.js';
-import { BILLING_EVENTS } from './billing.js';
+import { BillingStateError } from './billing.js';
 import { EmailTakenError, GROUP_OPEN_DAYS } from './store/db.js';
 import { buildRetention, retentionSince } from './retention.js';
 import {
@@ -19,6 +19,7 @@ const DAILY_TTL = 36 * 3600;
 // between UTC+14 and UTC-12 would give two days' worth of quests at once.
 export const TIME_ZONE_CHANGE_DAYS = 7;
 export const SESSION_DAYS = 60;
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export const LOGIN_LINK_MINUTES = 20;
 const LINKS_PER_EMAIL_PER_HOUR = 5;
 export const EMAIL_LINK_MINUTES = 60;
@@ -53,7 +54,7 @@ export function createService({
   mailer = { configured: false, send: async () => false },
   pusher = { publicKey: null, send: async () => 'unconfigured' },
   weather = null, // (lat, lon, day) -> description or null
-  billing = null, // Stripe (billing.js); null means demo mode, where plans are free to change
+  billing = null, // Paddle (billing.js); null means demo mode, where plans are free to change
   appUrl = 'http://localhost:3000',
   ownerEmail = null, // whose account may see the statistics
   unsubscribeSecret = null, // signs unsubscribe links; reminder emails need it
@@ -75,7 +76,7 @@ export function createService({
   async function present(user) {
     const today = dayOf(user);
     const start = weekStart(today);
-    const { lastNudgeDay, nudgeSent, stripeCustomerId, billingStatus, billingInterval, billingCancelsAt, ...rest } = user;
+    const { lastNudgeDay, nudgeSent, billingCustomerId, billingStatus, billingInterval, billingCancelsAt, ...rest } = user;
     return {
       ...rest,
       ...(billing ? { billing: billingStatus ? { status: billingStatus, interval: billingInterval, cancelsAt: billingCancelsAt } : null } : {}),
@@ -377,12 +378,13 @@ export function createService({
     await saveDaily(user.id, await buildDaily(user, day, current.rerolls), { ifRerolls: current.rerolls });
   }
 
-  // Stripe's own error messages and status codes are for us, not the user.
-  async function askStripe(fn) {
+  // Paddle's own error messages and status codes are for us, not the user.
+  async function askPaddle(fn) {
     try {
       return await fn();
     } catch (e) {
       if (e instanceof HttpError) throw e;
+      if (e instanceof BillingStateError) throw new HttpError(409, e.message);
       log.error?.(e);
       throw new HttpError(502, 'The payment service didn\'t answer. Try again in a moment.');
     }
@@ -391,23 +393,38 @@ export function createService({
   function needBilling() {
     if (!billing) throw new HttpError(404, 'Payments are not set up on this server');
   }
+  /** The user, who must have started a checkout at some point. */
+  async function billedUser(id) {
+    needBilling();
+    const user = await db.getUser(id);
+    if (!user?.billingCustomerId) throw new HttpError(409, 'There is no subscription to manage yet');
+    return user;
+  }
+  const payPage = (transaction, purpose) => ({ url: `${appUrl.replace(/\/$/, '')}/pay?${new URLSearchParams({ _ptxn: transaction, for: purpose })}` });
 
-  // Ask Stripe for the customer's current state instead of trusting the event:
-  // events can arrive late, twice or out of order.
-  async function syncBilling(customerId) {
-    const user = await db.getUserByStripeCustomer(customerId);
-    if (!user) return; // not one of ours, e.g. another product on the account
+  // Ask Paddle for the user's current state instead of trusting the event:
+  // events can arrive late, twice or out of order. Returns the user as stored.
+  async function syncBilling(user) {
     const seq = await db.nextBillingSeq(user.id);
-    const updated = await db.applyBilling(user.id, seq, await billing.entitlement(customerId));
-    if (!updated) return; // a later look-up was written first
+    const updated = await db.applyBilling(user.id, seq, await billing.entitlement(user.billingCustomerId, user.id));
+    if (!updated) return db.getUser(user.id); // a later look-up was written first
     await writeUser(updated);
     if (updated.plan !== user.plan) await repickDaily(updated);
+    return updated;
+  }
+  /** Change something at Paddle, then show the result without waiting for the webhook. */
+  async function changeBilling(id, change) {
+    const user = await billedUser(id);
+    return askPaddle(async () => {
+      await change(user.billingCustomerId);
+      return present(await syncBilling(user));
+    });
   }
 
   return {
     plans: () => Object.values(PLANS),
 
-    capabilities: () => ({ push: pusher.publicKey, email: mailer.configured, payments: Boolean(billing), feedbackReasons: FEEDBACK_REASONS }),
+    capabilities: () => ({ push: pusher.publicKey, email: mailer.configured, payments: Boolean(billing), ...(billing ? { paddle: billing.client } : {}), feedbackReasons: FEEDBACK_REASONS }),
 
     previewCapacity: (rawPrefs) => dailyCapacity(normalisePreferences(rawPrefs)),
 
@@ -426,7 +443,7 @@ export function createService({
       // A code that no longer works must not stop anyone from signing up.
       const invited = Boolean(invite && ((await db.getGroupByCode(invite)) ?? (await db.getCrewByCode(invite))));
       const user = await db.createUser({ name, email: normEmail(email), timeZone, preferences: normalisePreferences(preferences), invited });
-      // With payments on everyone starts free; Checkout and the webhook do the rest.
+      // With payments on everyone starts free; checkout and the webhook do the rest.
       const withPlan = plan === 'free' || billing ? user : await db.updateUser(user.id, { plan });
       return { user: await present(await writeUser(withPlan)), session: await startSession(user.id) };
     },
@@ -558,9 +575,9 @@ export function createService({
       if (!result) throw new HttpError(400, 'That link has expired or was already used. Ask for a new one in Settings.');
       const { user, previous } = result;
       await writeUser(user);
-      if (billing && user.stripeCustomerId) {
+      if (billing && user.billingCustomerId) {
         // Receipts go to this address. Not worth failing the change over.
-        try { await billing.updateEmail(user.stripeCustomerId, user.email); } catch (e) { log.error?.(e); }
+        try { await billing.updateEmail(user.billingCustomerId, user.email); } catch (e) { log.error?.(e); }
       }
       if (previous && previous !== user.email) {
         const body = 'The email on your Questival account was changed, and this address no longer signs in to it. If that wasn\'t you, someone else has access to your account.';
@@ -574,17 +591,17 @@ export function createService({
     },
 
     /**
-     * Deletes the account for good: the Stripe subscription, photos, then the
-     * user with everything that hangs off it, then cached copies. Stripe and
+     * Deletes the account for good: the paid subscription, photos, then the
+     * user with everything that hangs off it, then cached copies. Paddle and
      * photos go first because without the account there would be no way to
      * retry them, and a subscription left behind keeps charging.
      */
     async deleteAccount(id) {
-      const { stripeCustomerId, billingStatus } = (await db.getUser(id)) ?? {};
-      if (stripeCustomerId && (billing || billingStatus)) {
+      const { billingCustomerId, billingStatus } = (await db.getUser(id)) ?? {};
+      if (billingCustomerId && (billing || billingStatus)) {
         try {
-          if (!billing) throw new Error(`User ${id} has a subscription but the STRIPE_* variables are not set`);
-          await billing.removeCustomer(stripeCustomerId);
+          if (!billing) throw new Error(`User ${id} has a subscription but the PADDLE_* variables are not set`);
+          await billing.endAll(billingCustomerId, id);
         } catch (e) {
           log.error?.(e);
           throw new HttpError(503, 'Your subscription could not be cancelled, so your account is still here. Try again in a few minutes.');
@@ -662,8 +679,8 @@ export function createService({
       if (billing) {
         if (plan !== 'free') throw new HttpError(402, 'Paid plans start at checkout');
         // Leaving a paid plan from before payments were on is fine. A real
-        // subscription has to end in Stripe, or it would keep charging.
-        if ((await db.getUser(id)).billingStatus) throw new HttpError(409, 'Cancel your subscription under Manage billing');
+        // subscription has to end at Paddle, or it would keep charging.
+        if ((await db.getUser(id)).billingStatus) throw new HttpError(409, 'Cancel your subscription first');
       }
       const user = await db.updateUser(id, { plan });
       await repickDaily(user);
@@ -671,36 +688,39 @@ export function createService({
     },
 
     // ---------- payments ----------
-    /** Where to send the user to buy the paid plan, or switch between monthly and yearly. */
+    /** Where to send the user to buy the paid plan, or to pay a renewal that failed. */
     async checkout(id, interval) {
       needBilling();
       const user = await db.getUser(id);
       if (!user) throw new HttpError(404, 'User not found');
       // Without an email there is no way back into the account once the session ends.
       if (!user.email) throw new HttpError(400, 'A paid plan needs a pass with an email address, so you can sign in again');
-      return askStripe(async () => {
+      return askPaddle(async () => {
         const customer = await billing.ensureCustomer(user);
-        // Saved before anyone can pay, so the webhook always finds the user.
-        if (customer !== user.stripeCustomerId) {
-          const saved = await db.updateUser(id, { stripeCustomerId: customer });
+        // Saved before anyone can pay, so the webhook always finds it.
+        if (customer !== user.billingCustomerId) {
+          const saved = await db.updateUser(id, { billingCustomerId: customer });
           if (!saved) throw new HttpError(404, 'User not found'); // deleted meanwhile
           await writeUser(saved);
         }
-        return {
-          url: await billing.buyUrl(customer, {
-            userId: id, interval, successUrl: link({ billing: 'success' }), cancelUrl: link({ billing: 'cancelled' }), portalUrl: link({ billing: 'portal' }),
-          }),
-        };
+        return payPage(await billing.startCheckout(customer, { userId: id, interval }), 'plan');
       });
     },
 
-    /** Where to send the user to change card, see invoices or cancel. */
-    async billingPortal(id, { cancel = false } = {}) {
-      needBilling();
-      const user = await db.getUser(id);
-      if (!user?.stripeCustomerId) throw new HttpError(409, 'There is no subscription to manage yet');
-      return askStripe(async () => ({ url: await billing.manageUrl(user.stripeCustomerId, { cancel, returnUrl: link({ billing: 'portal' }) }) }));
+    /** Where to send the user to change their card. */
+    async changeCard(id) {
+      const user = await billedUser(id);
+      return askPaddle(async () => payPage(await billing.startCardChange(user.billingCustomerId, id), 'card'));
     },
+
+    /** What switching between monthly and yearly costs right now. Changes nothing. */
+    async previewSwitch(id, interval) {
+      const user = await billedUser(id);
+      return askPaddle(() => billing.previewSwitch(user.billingCustomerId, id, interval));
+    },
+    switchInterval: (id, interval) => changeBilling(id, (customer) => billing.switchInterval(customer, id, interval)),
+    cancelPlan: (id) => changeBilling(id, (customer) => billing.cancel(customer, id)),
+    keepPlan: (id) => changeBilling(id, (customer) => billing.keep(customer, id)),
 
     /** The user straight from the database, for the page that waits for a payment to land. */
     async freshUser(id) {
@@ -709,7 +729,7 @@ export function createService({
       return present(await writeUser(user));
     },
 
-    /** One webhook delivery. Throws on failure, so Stripe sends it again. */
+    /** One webhook delivery. Throws on failure, so Paddle sends it again. */
     async billingEvent(rawBody, signature) {
       needBilling();
       let event;
@@ -718,19 +738,22 @@ export function createService({
       } catch {
         throw new HttpError(400, 'Invalid signature');
       }
-      if (await db.hasStripeEvent(event.id)) return { received: true, duplicate: true };
-      const c = event.data?.object?.customer;
-      const customerId = typeof c === 'string' ? c : c?.id;
-      if (BILLING_EVENTS.has(event.type) && customerId) {
+      if (await db.hasBillingEvent(event.id)) return { received: true, duplicate: true };
+      if (UUID.test(event.userId ?? '')) {
         try {
-          await syncBilling(customerId);
+          const user = await db.getUser(event.userId);
+          // Normal for the last events of a deleted account. An active
+          // subscription here needs a look in Paddle.
+          if (!user) log.warn?.(`billing: ${event.type} for user ${event.userId}, who doesn't exist (customer ${event.customer})`);
+          else if (user.billingCustomerId !== event.customer) log.error?.(`billing: ${event.type} for user ${user.id} names customer ${event.customer}, not ${user.billingCustomerId}`);
+          else await syncBilling(user);
         } catch (e) {
           log.error?.(e);
           throw new HttpError(500, 'Event not handled');
         }
       }
       // Recorded last: a failure above must not mark it as done.
-      await db.addStripeEvent(event.id, event.type);
+      await db.addBillingEvent(event.id, event.type);
       return { received: true };
     },
 
