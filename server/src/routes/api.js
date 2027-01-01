@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import { CATALOGUE, CATEGORIES, QUESTS, TEMPLATE_COUNT } from '../data/quests.js';
+import { HOBBIES } from '../data/hobbies.js';
 import { ADDONS, DELIVERY, FEEDBACK_REASONS, TRAITS } from '../engine/recommend.js';
 import multipart from '@fastify/multipart';
 import { EmailTakenError } from '../store/db.js';
@@ -91,6 +92,11 @@ export default async function api(app, { service, secureCookies = false, cronSec
     reply.header('cache-control', 'public, max-age=300');
     // One per base quest or template, for browsing. Variants are not listed.
     return CATALOGUE;
+  });
+
+  app.get('/hobbies', async (req, reply) => {
+    reply.header('cache-control', 'public, max-age=300');
+    return HOBBIES;
   });
 
   app.post('/recommendations', {

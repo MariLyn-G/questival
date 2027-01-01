@@ -119,10 +119,13 @@ test('a thumbs down removes the quest and its reasons steer the rest', () => {
   const after = recommend(prefs, { seed: 's', count: 5, taste });
   assert.ok(!after.some((q) => q.id === target.id));
 
+  // Averaged over many seeds: removing the disliked quest shifts the jitter of
+  // every quest after it, so a single seed can go either way by luck.
   const pricey = QUESTS.find((q) => q.budget === 2);
-  const cheap = recommend(prefs, { seed: 's', count: 5, taste: buildTaste([{ questId: pricey.id, vote: -1, reasons: ['too-pricey'] }]) });
-  const avg = (list) => list.reduce((n, q) => n + q.budget, 0) / list.length;
-  assert.ok(avg(cheap) <= avg(before), 'cheaper picks after "too pricey"');
+  const tooPricey = buildTaste([{ questId: pricey.id, vote: -1, reasons: ['too-pricey'] }]);
+  const splurges = (opts) => Array.from({ length: 100 }, (_, i) => recommend(prefs, { seed: `s${i}`, count: 5, ...opts })).flat().filter((q) => q.budget === 2).length;
+  const [usual, cheaper] = [splurges({}), splurges({ taste: tooPricey })];
+  assert.ok(cheaper < usual / 2, `"too pricey" should at least halve splurges: ${usual} before, ${cheaper} after`);
 
   const liked = buildTaste([{ questId: QUESTS.find((q) => q.category === 'learning').id, vote: 1 }]);
   const withLike = recommend(normalisePreferences({ budget: 2, minutes: 1440 }), { seed: 'x', count: 5, taste: liked });

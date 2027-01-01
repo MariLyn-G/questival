@@ -291,6 +291,20 @@ button { font: inherit; color: inherit; }
 .xp-text { font-family: var(--display); font-weight: 800; font-size: 20px; color: var(--violet-dark); }
 .go-btn { width: 48px; height: 48px; border-radius: 16px; background: var(--ink); color: var(--lime); display: grid; place-items: center; border: 0; cursor: pointer; }
 .go-btn .ico { stroke-width: 2.6; }
+.more-btn { align-self: center; }
+
+/* ---------- hobbies ---------- */
+.hobby-intro { margin-top: 12px; }
+.hobby-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 20px; }
+.hobby-card { background: var(--white); border: 3px solid var(--ink); border-radius: 24px; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+.hobby-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.hobby-top .cat-pill { background: var(--cat, var(--lime)); font-size: 12px; }
+.hobby-top .chip { font-size: 13px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+.hobby-top .chip.free { background: var(--lime); color: var(--ink); }
+.hobby-card h3 { font-size: 22px; line-height: 1.15; letter-spacing: -.015em; }
+.hobby-card p { line-height: 1.5; color: var(--muted); }
+.hobby-step { margin-top: auto; background: var(--bg); border-radius: 14px; padding: 12px 14px; font-size: 15px; line-height: 1.45; }
+.hobby-step strong { display: block; font-size: 13px; }
 
 /* ---------- pricing ---------- */
 .pricing { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 28px; align-items: center; }

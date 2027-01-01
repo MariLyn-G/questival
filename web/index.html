@@ -65,6 +65,7 @@
       <nav aria-label="Main" class="site-nav">
         <a href="#how">How it works</a>
         <a href="#quests">Quests</a>
+        <a href="#hobbies">Hobbies</a>
         <a href="#post">By mail</a>
         <a href="#pricing">Pricing</a>
       </nav>
@@ -237,9 +238,23 @@
     <section id="quests" class="section wrap">
       <div class="section-head split">
         <h2>A taste of this week's drops</h2>
-        <div class="filters" role="group" aria-label="Filter quests" id="gallery-filters"></div>
+        <div class="filters" role="group" aria-label="Filter quests by cost" id="gallery-cost"></div>
       </div>
+      <div class="filters" role="group" aria-label="Filter quests by category" id="gallery-filters"></div>
       <div class="gallery" id="gallery"></div>
+      <button type="button" class="btn btn-white btn-md btn3d more-btn" id="gallery-more" hidden>Show more quests</button>
+    </section>
+
+    <section id="hobbies" class="section wrap" hidden>
+      <div class="section-head split">
+        <div>
+          <h2>Hobbies worth a try</h2>
+          <p class="hobby-intro">A quest takes an afternoon. A hobby sticks around. Each one comes with a first step for this week.</p>
+        </div>
+        <div class="filters" role="group" aria-label="Filter hobbies by cost" id="hobby-cost"></div>
+      </div>
+      <div class="hobby-grid" id="hobby-grid"></div>
+      <button type="button" class="btn btn-white btn-md btn3d more-btn" id="hobby-more" hidden>Show more hobbies</button>
     </section>
 
     <section id="pricing" class="section wrap">
@@ -272,7 +287,7 @@
 
     <footer class="site-footer wrap">
       <span class="footer-brand">Questival</span>
-      <nav aria-label="Footer"><a href="#how">How it works</a><a href="#quests">Quests</a><a href="#pricing">Pricing</a></nav>
+      <nav aria-label="Footer"><a href="#how">How it works</a><a href="#quests">Quests</a><a href="#hobbies">Hobbies</a><a href="#pricing">Pricing</a></nav>
       <span>Quests are suggestions. Use your judgement and stay safe.</span>
     </footer>
   </div>
@@ -458,6 +473,15 @@
           <div class="badges" id="badge-grid"></div>
         </section>
       </div>
+
+      <section id="dash-hobbies" aria-label="Hobby ideas" class="panel" hidden>
+        <div class="panel-head">
+          <h2>Hobby ideas</h2>
+          <div class="filters" role="group" aria-label="Filter hobbies by cost" id="dash-hobby-cost"></div>
+        </div>
+        <div class="hobby-grid" id="dash-hobby-grid"></div>
+        <button type="button" class="btn btn-white btn-sm btn3d more-btn" id="dash-hobby-more">Show me others</button>
+      </section>
 
       <section id="groups" aria-label="Group quests" class="panel" hidden>
         <div class="panel-head"><h2>Group quests</h2><span class="panel-note" id="groups-note"></span></div>
