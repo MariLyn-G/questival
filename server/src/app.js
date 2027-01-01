@@ -61,6 +61,7 @@ export async function buildApp({
   // Where the site lives; sign-in and invite links point here.
   appUrl = process.env.APP_URL || `http://localhost:${process.env.PORT ?? 3000}`,
   cronSecret = process.env.CRON_SECRET || null,
+  ownerEmail = process.env.OWNER_EMAIL || null, // who may see /stats.html
   billing = createBilling(), // null (demo mode) unless the STRIPE_* variables are set
   secureCookies = process.env.NODE_ENV === 'production',
 } = {}) {
@@ -74,6 +75,7 @@ export async function buildApp({
   if (cronSecret && cronSecret.length < 32) throw new Error('CRON_SECRET must be at least 32 characters');
   const service = createService({
     db, cache, photos, mailer, pusher, billing, appUrl, log: app.log,
+    ownerEmail,
     // Reminders only run with a CRON_SECRET, so it can sign their unsubscribe links too.
     unsubscribeSecret: cronSecret,
     weather: weather === undefined ? createWeather({ cache }) : weather,

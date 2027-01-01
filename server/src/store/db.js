@@ -63,6 +63,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS last_nudge_day date;
 -- What already went out on a day when part of the reminder failed.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS nudge_sent jsonb;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS location jsonb;
+-- Signed up after opening a friend's group invite.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS invited boolean NOT NULL DEFAULT false;
 -- Group quest completions don't count toward the daily limit.
 ALTER TABLE completions ADD COLUMN IF NOT EXISTS group_id uuid;
 
@@ -73,6 +75,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at timestamptz NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+-- The address whose sign-in link started the session. Null for sessions from
+-- sign-up, where nobody has shown they can read mail for the address.
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS link_email text;
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
 CREATE TABLE IF NOT EXISTS login_tokens (
   token_hash text PRIMARY KEY,
@@ -198,6 +203,7 @@ class MemoryDb {
   groups = new Map(); // id -> group
   members = new Map(); // groupId -> Map(userId -> joinedAt)
   pushSubs = new Map(); // endpoint -> { userId, endpoint, keys }
+  invited = new Set(); // ids of users who signed up through a group invite
   billingSeq = new Map(); // userId -> { next, applied }
   stripeEvents = new Set();
 
@@ -207,7 +213,7 @@ class MemoryDb {
     return true;
   }
 
-  async createUser({ name, email, preferences, timeZone = 'UTC' }) {
+  async createUser({ name, email, preferences, timeZone = 'UTC', invited = false }) {
     if (email && this.emails.has(email)) throw new EmailTakenError();
     const user = {
       id: randomUUID(),
@@ -219,6 +225,7 @@ class MemoryDb {
       createdAt: new Date().toISOString(),
     };
     this.users.set(user.id, user);
+    if (invited) this.invited.add(user.id);
     if (email) this.emails.set(email, user.id);
     return structuredClone(user);
   }
@@ -267,6 +274,7 @@ class MemoryDb {
       }
     }
     this.emailTokens.delete(id);
+    this.invited.delete(id);
     this.completions.delete(id);
     this.billingSeq.delete(id);
     if (u.email) this.emails.delete(u.email);
@@ -312,8 +320,8 @@ class MemoryDb {
   }
 
   // ---------- sign-in ----------
-  async createSession(tokenHash, userId, expiresAt) {
-    this.sessions.set(tokenHash, { userId, expiresAt });
+  async createSession(tokenHash, userId, expiresAt, linkEmail = null) {
+    this.sessions.set(tokenHash, { userId, expiresAt, linkEmail });
   }
   async getSession(tokenHash) {
     const s = this.sessions.get(tokenHash);
@@ -412,6 +420,15 @@ class MemoryDb {
   async listPushSubscriptions(userId) {
     return [...this.pushSubs.values()].filter((s) => s.userId === userId).map(({ endpoint, keys }) => ({ endpoint, keys }));
   }
+
+  // ---------- statistics ----------
+  /** Everyone who signed up on or after `since`, with the days they completed a quest. */
+  async listRetention(since, exceptUserId) {
+    return [...this.users.values()].filter((u) => u.id !== exceptUserId && u.createdAt >= since).map((u) => ({
+      createdAt: u.createdAt, timeZone: u.timeZone, invited: this.invited.has(u.id), days: [...new Set(this.#rows(u.id).map((c) => c.day))],
+    }));
+  }
+
   #rows(userId) {
     return this.completions.get(userId) ?? [];
   }
@@ -533,11 +550,11 @@ class PostgresDb {
     await this.pool.query('SELECT 1');
     return true;
   }
-  async createUser({ name, email, preferences, timeZone = 'UTC' }) {
+  async createUser({ name, email, preferences, timeZone = 'UTC', invited = false }) {
     try {
       const { rows } = await this.pool.query(
-        'INSERT INTO users (id, name, email, preferences, time_zone) VALUES ($1,$2,$3,$4,$5) RETURNING *',
-        [randomUUID(), name, email ?? null, preferences, timeZone],
+        'INSERT INTO users (id, name, email, preferences, time_zone, invited) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',
+        [randomUUID(), name, email ?? null, preferences, timeZone, invited],
       );
       return rowToUser(rows[0]);
     } catch (e) {
@@ -644,14 +661,14 @@ class PostgresDb {
   }
 
   // ---------- sign-in ----------
-  async createSession(tokenHash, userId, expiresAt) {
-    await this.pool.query('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)', [tokenHash, userId, expiresAt]);
+  async createSession(tokenHash, userId, expiresAt, linkEmail = null) {
+    await this.pool.query('INSERT INTO sessions (token_hash, user_id, expires_at, link_email) VALUES ($1, $2, $3, $4)', [tokenHash, userId, expiresAt, linkEmail]);
     // Opportunistic cleanup of this user's expired sessions.
     await this.pool.query('DELETE FROM sessions WHERE user_id = $1 AND expires_at < now()', [userId]);
   }
   async getSession(tokenHash) {
-    const { rows } = await this.pool.query('SELECT user_id, expires_at FROM sessions WHERE token_hash = $1', [tokenHash]);
-    return rows[0] ? { userId: rows[0].user_id, expiresAt: rows[0].expires_at.toISOString() } : null;
+    const { rows } = await this.pool.query('SELECT user_id, expires_at, link_email FROM sessions WHERE token_hash = $1', [tokenHash]);
+    return rows[0] ? { userId: rows[0].user_id, expiresAt: rows[0].expires_at.toISOString(), linkEmail: rows[0].link_email } : null;
   }
   async deleteSession(tokenHash) {
     await this.pool.query('DELETE FROM sessions WHERE token_hash = $1', [tokenHash]);
@@ -805,6 +822,20 @@ class PostgresDb {
     const { rows } = await this.pool.query('SELECT endpoint, keys FROM push_subscriptions WHERE user_id = $1', [userId]);
     return rows.map((r) => ({ endpoint: r.endpoint, keys: r.keys }));
   }
+
+  // ---------- statistics ----------
+  async listRetention(since, exceptUserId) {
+    const { rows } = await this.pool.query(
+      `SELECT u.created_at, u.time_zone, u.invited,
+              coalesce(array_agg(DISTINCT c.day::text) FILTER (WHERE c.day IS NOT NULL), '{}') AS days
+       FROM users u LEFT JOIN completions c ON c.user_id = u.id
+       WHERE u.created_at >= $1::timestamptz AND u.id <> $2
+       GROUP BY u.id`,
+      [`${since}T00:00:00Z`, exceptUserId],
+    );
+    return rows.map((r) => ({ createdAt: r.created_at.toISOString(), timeZone: r.time_zone, invited: r.invited, days: r.days }));
+  }
+
   async lastDoneDays(userId) {
     const { rows } = await this.pool.query('SELECT quest_id, max(day) AS day FROM completions WHERE user_id = $1 GROUP BY quest_id', [userId]);
     return new Map(rows.map((r) => [r.quest_id, isoDay(r.day)]));

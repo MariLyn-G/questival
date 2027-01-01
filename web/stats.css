@@ -1,0 +1,37 @@
+/* The owner's retention page. Builds on styles.css. */
+.stats { padding-block: 32px 64px; display: flex; flex-direction: column; gap: 24px; }
+.stats-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 12px; }
+.stats-head h1 { font-size: clamp(32px, 6vw, 48px); letter-spacing: -.03em; }
+#status:empty { display: none; }
+#report { display: flex; flex-direction: column; gap: 28px; }
+.stats-signin { max-width: 440px; gap: 12px; }
+.stats-signin label { font-weight: 700; }
+.stats-signin input { font: inherit; padding: 12px 14px; border: 2.5px solid var(--ink); border-radius: 14px; }
+
+.stats-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 24px; margin: 0; }
+.stats-tiles .panel { gap: 4px; padding: 20px 24px; }
+.stats-tiles dt { font-weight: 700; }
+.stats-tiles dd { margin: 0; font: 800 40px/1.1 var(--display); }
+.stats-tiles dd.sub { font: 500 14px/1.4 var(--body); color: var(--muted); }
+
+.stats-scroll { overflow-x: auto; }
+.stats table { border-collapse: separate; border-spacing: 2px; font-variant-numeric: tabular-nums; }
+.stats th { text-align: left; font-size: 14px; white-space: nowrap; padding: 8px 12px; }
+.stats tbody th { position: sticky; left: 0; background: var(--white); }
+.stats td { padding: 8px 12px; border-radius: 8px; white-space: nowrap; }
+.stats td[class] { min-width: 84px; }
+.stats td strong { display: block; font-size: 17px; line-height: 1.2; }
+.stats td span { font-size: 13px; }
+/* One hue, darker for a larger share. Ink text stays readable on all of them. */
+.stats .s0 { background: #f4f0ff; }
+.stats .s1 { background: #e6e0ff; }
+.stats .s2 { background: #d0c4ff; }
+.stats .s3 { background: #b9a8ff; }
+.stats .s4 { background: #a18bff; }
+.stats .running { outline: 2px dashed var(--ink); outline-offset: -2px; }
+.stats-notes { margin: 0; padding-left: 20px; color: var(--muted); font-size: 15px; }
+@media (max-width: 560px) {
+  .stats .panel { padding: 20px 16px; }
+  .stats th, .stats td { padding: 8px 6px; }
+  .stats .panel h2 { font-size: 22px; }
+}

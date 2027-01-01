@@ -418,6 +418,8 @@ async function submitSignup(e) {
   btn.disabled = true;
   try {
     const body = { name: f.elements.name.value.trim(), plan: pendingOffer().plan.id, preferences: quizPrefs(), timeZone: browserTimeZone(), email: f.elements.email.value.trim() };
+    const invite = storage.get(PENDING_JOIN);
+    if (invite) body.invite = invite;
     state.user = await api('/subscriptions', { method: 'POST', body });
     setSignedIn(true);
     if (paysAtSignup()) {

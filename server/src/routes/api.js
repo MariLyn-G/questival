@@ -125,6 +125,7 @@ export default async function api(app, { service, secureCookies = false, cronSec
           plan: planId,
           preferences,
           timeZone: { type: 'string', minLength: 1, maxLength: 64 },
+          invite: { type: 'string', maxLength: 64 }, // code of the group invite that brought them here
         },
       },
     },
@@ -312,6 +313,12 @@ export default async function api(app, { service, secureCookies = false, cronSec
 
   app.post('/groups/:code/complete', { schema: { params: groupParams, body: noteBody }, preHandler: signedIn },
     async (req) => service.completeGroup(req.params.code, req.userId, req.body?.note ?? null));
+
+  // ---------- statistics ----------
+  app.get('/stats/retention', { preHandler: signedIn }, async (req, reply) => {
+    reply.header('cache-control', 'no-store');
+    return service.retention(readCookie(req, SESSION_COOKIE), req.userId);
+  });
 
   // ---------- reminders ----------
   app.post('/users/:id/push', {

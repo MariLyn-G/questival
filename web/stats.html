@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex" />
+  <title>Weekly retention · Questival</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/stats.css" />
+</head>
+<body>
+  <main class="wrap stats">
+    <header class="stats-head">
+      <h1>Weekly retention</h1>
+      <a href="/">Back to Questival</a>
+    </header>
+
+    <p id="status" role="status">Loading…</p>
+
+    <form id="signin" class="panel stats-signin" hidden>
+      <label for="email">Your email</label>
+      <input id="email" name="email" type="email" required maxlength="200" autocomplete="email" />
+      <button type="submit" class="btn btn-lime btn-md btn3d">Email me a link</button>
+      <p class="dialog-note">Open the link in this browser, then come back to this page.</p>
+    </form>
+
+    <div id="report" hidden>
+      <dl class="stats-tiles">
+        <div class="panel"><dt id="t-test-label"></dt><dd id="t-test"></dd><dd class="sub" id="t-test-note"></dd></div>
+        <div class="panel"><dt>People signed up</dt><dd id="t-people"></dd><dd class="sub" id="t-people-note"></dd></div>
+        <div class="panel"><dt>Came through an invite</dt><dd id="t-invited"></dd><dd class="sub" id="t-invited-note"></dd></div>
+      </dl>
+
+      <section class="panel" aria-labelledby="table-h">
+        <h2 id="table-h">People who completed a quest, by week</h2>
+        <div class="stats-scroll" tabindex="0" role="region" aria-labelledby="table-h"><table id="table"></table></div>
+        <ul class="stats-notes">
+          <li>Week 1 is a person's sign-up day and the next 6 days. Each row is everyone who signed up in that calendar week.</li>
+          <li>A dashed cell is still running for someone in the row, so its number can rise.</li>
+          <li>Your own account isn't counted. Deleted accounts drop out of every week, so these numbers can look better than what happened.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="/stats.js"></script>
+</body>
+</html>
