@@ -1,18 +1,30 @@
 name: Deploy to Cloudflare
 
-# Manual only: run it from the Actions tab when you want to ship.
+# Runs when Render reports that the API is live, with the same commit, so a new
+# site never calls an older API. Render itself waits for the tests on main
+# (render.yaml). Don't trigger this on push or on the Tests workflow instead:
+# Render waits for every check on the commit, so a job here that waited for
+# Render would block both.
+# It can also be run by hand from the Actions tab.
 on:
+  deployment_status:
   workflow_dispatch:
-
-concurrency:
-  group: deploy-cloudflare
-  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   deploy:
+    # Render names the GitHub environment "<branch> - <service>". If the service
+    # is renamed in Render, change it here too, or the site stops deploying.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.deployment_status.state == 'success' &&
+      github.event.deployment.environment == 'main - questival-api')
+    # On the job, not the workflow: a skipped run must not replace a waiting one.
+    concurrency:
+      group: deploy-cloudflare
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     environment: production
     steps:

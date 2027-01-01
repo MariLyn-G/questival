@@ -11,7 +11,7 @@ services:
     dockerfilePath: ./server/Dockerfile
     dockerContext: .
     healthCheckPath: /healthz
-    autoDeploy: false
+    autoDeployTrigger: checksPass # deploy main once its GitHub checks pass
     envVars:
       - key: SERVE_STATIC
         value: "false"
