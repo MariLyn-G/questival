@@ -3,9 +3,9 @@
 A subscription that sends you **side quests**: small real-life adventures picked to fit your interests, personality, energy, budget and free time.
 
 - Take the quiz to get a free preview of quests picked for you, no account needed.
-- Two plans: Wanderer (free, 1 personalised quest a day) and Explorer ($4.99 a month or $35 a year, 3 a day, group quests).
+- Two plans: Wanderer (free, 1 personalised quest a day) and Explorer ($4.99 a month or $35 a year, 3 a day, crews).
 - Complete quests to earn XP, build streaks and level up. Paid plans can reroll quests they don't like.
-- Sign in with a one-time email link. Rate quests 👍/👎, set a weekly goal to bank streak freezes, get a daily reminder by email or push, invite friends to group quests (Explorer), and share a quest card.
+- Sign in with a one-time email link. Rate quests 👍/👎, set a weekly goal to bank streak freezes, get a daily reminder by email or push, invite friends to group quests, keep a crew going with a shared streak and photo album (Explorer), and share a quest card.
 
 ## Architecture
 
@@ -139,10 +139,18 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | POST | `/api/auth/email` | Confirm the new email with the link's token `{ token }` |
 | PUT | `/api/users/:id/settings` | `{ weeklyGoal?, nudge?: { email, push, hour }, location?: { lat, lon } \| null }` |
 | PUT | `/api/users/:id/quests/:questId/feedback` | `{ vote: 1 \| -1 \| 0, reasons? }` |
-| POST | `/api/users/:id/quests/:questId/group` | Start a group quest (Explorer), returns the invite link |
+| POST | `/api/users/:id/quests/:questId/group` | Start a group quest (any plan), returns the invite link |
 | GET | `/api/users/:id/groups` | Group quests you're in |
 | GET | `/api/groups/:code` | Invite preview; members see who's in |
-| POST | `/api/groups/:code/join`, `/api/groups/:code/complete` | Join, complete (`{ note? }`) |
+| POST | `/api/groups/:code/join`, `/api/groups/:code/complete` | Join, complete (`{ note? }`). Completing works for crew quests too |
+| GET, POST | `/api/users/:id/crews` | Your crews with their open quests; start one `{ name }` (Explorer) |
+| GET, POST | `/api/crews/join/:code` | Invite preview (name and size only); join |
+| GET | `/api/crews/:crewId` | The crew with its history and album (latest 100 quests) |
+| POST | `/api/crews/:crewId/quests/:questId` | Make a quest from today's list the crew's quest, one a day |
+| PUT, DELETE | `/api/crews/:crewId/album/:code` | Share your photo of that crew quest, or take it back |
+| GET | `/api/crews/:crewId/photos/:photoId` | A shared photo, members only. `?size=thumb` |
+| POST | `/api/crews/:crewId/link` | New invite link, the old one stops working (manager) |
+| DELETE | `/api/crews/:crewId/members/me`, `.../members/:memberId` | Leave; remove a member (manager) |
 | POST, DELETE | `/api/users/:id/push` | Save or remove a web push subscription |
 | GET | `/api/unsubscribe?token=` | Page that asks before turning off reminder emails. Changes nothing |
 | POST | `/api/unsubscribe?token=` | Turn off reminder emails. No session needed, the token is signed |
@@ -194,7 +202,7 @@ A photo can be added when a quest is completed, or later the same day. `server/s
 - Photos are stored as `PHOTO_DIR/<userId>/<photoId>-full.webp`. Ids are UUIDs and are checked again before any path is built.
 - Storage is local disk by default (`PHOTO_DIR`, default `server/data/photos`; a Docker volume in compose). Set `PHOTO_S3_BUCKET`, `PHOTO_S3_ENDPOINT`, `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` to use S3-compatible storage (Cloudflare R2, AWS S3, MinIO) instead. Needed for more than one host, or any host whose disk is wiped on restart. The credentials must be allowed to read, write, delete and list objects; an R2 "Object Read & Write" token is.
 - iPhones: the file picker doesn't ask for HEIC, so iOS Safari converts photos to JPEG before upload. The prebuilt sharp can't decode HEIC itself.
-- Only the signed-in owner can fetch a photo.
+- Only the signed-in owner can fetch a photo, unless they shared it with a crew (see Crews).
 
 ## Days, limits and streaks
 
@@ -217,7 +225,7 @@ Accounts made before sign-in existed were identified by an id in the browser. Th
 
 Settings → Delete account, or `DELETE /api/users/:id`. It cancels the Stripe subscription at once (no refund) and deletes the Stripe customer, removes the photos (everything under the user's folder, on disk or in S3/R2), then the user row. Completions, daily lists, sessions, sign-in and email links, feedback, group memberships and push subscriptions cascade. If Stripe or photo storage is down the account stays, so the user can try again. Cached copies are cleared and a marker in the cache makes every request with an old cookie fail from that moment.
 
-Group quests the user started stay for the other members, with no owner: invites then say "A friend". A group with nobody else in it is deleted.
+Group quests the user started stay for the other members, with no owner: invites then say "A friend". A group with nobody else in it is deleted. Crews work the same way, and photos the user shared leave the album.
 
 ## Reminders
 
@@ -259,9 +267,19 @@ How it behaves:
 - Users who picked the paid plan in demo mode keep it, free, after payments are turned on. To end that: `UPDATE users SET plan = 'free' WHERE plan <> 'free' AND billing_status IS NULL;`
 - A sleeping Render instance can miss the first delivery of an event. Stripe retries for up to 3 days (three times over a few hours in a sandbox).
 
-## Group quests and share cards
+## Group quests, crews and share cards
 
-An Explorer user can turn any non-solo quest on today's list into a group quest and share its invite link. Anyone with the link can join, free plans included, for two days after the quest's day, up to 8 people. Members see who else is in and who has finished, and get +10 XP for completing it while the group has at least two people. A friend's group completion doesn't use their own daily quest.
+Any user can turn any non-solo quest on today's list into a group quest and share its invite link. Anyone with the link can join, free plans included, for two days after the quest's day, up to 8 people. Members see who else is in and who has finished, and get +10 XP for completing it while the group has at least two people. A friend's group completion doesn't use their own daily quest.
+
+### Crews
+
+A crew is a group of up to 8 people that keeps going. Each crew quest is a `quest_groups` row with a `crew_id`, so completing, the 2-day window and bonus XP work as in one-time group quests.
+
+- **Who pays**: starting a crew needs a plan with `together`. One paying member, not necessarily the starter, unlocks it for everyone, and joining is free. A person can be in 5 crews, so one plan can't unlock an unlimited number. When nobody in it pays, the crew is paused: members, streak and open quests stay visible, the history and other people's photos are hidden, and no quests or photos can be added. Nothing is deleted, and members can still leave or take back their own photos.
+- **Streak**: counted in weeks (Monday to Sunday). A week counts once two members finish the same crew quest, and it is the week the quest was started in. Weeks are stored in `crew_weeks`, so the streak survives a member leaving.
+- **Album**: a photo stays private until its owner shares it, one crew quest at a time. `group_photos` only points to it; the file stays in the owner's folder. Replacing the photo ends the share. Leaving the crew or deleting the account removes that person's photos and their part in the history.
+- **Manager**: the longest-standing member can make a new invite link and remove people. There is no stored owner, so the role passes on by itself. Removing someone also changes the link.
+- The invite link doesn't expire. Without joining it shows the crew's name and size, no names of people.
 
 The share card is drawn on a canvas in the browser (quest, photo, XP, streak, level) and shared with the Web Share API or downloaded. Nothing is uploaded or made public.
 

@@ -3,7 +3,7 @@
 
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
-import { nextStreak, weekStart, weeklyReward } from '../engine/recommend.js';
+import { addDays, nextStreak, weekStart, weeklyReward } from '../engine/recommend.js';
 
 // Idempotent: safe to run on every start and on databases created by older
 // versions. Workers run it under an advisory lock so they don't race.
@@ -124,6 +124,43 @@ CREATE TABLE IF NOT EXISTS group_members (
 );
 CREATE INDEX IF NOT EXISTS group_members_user ON group_members (user_id);
 
+-- Crews: groups that keep going. A crew quest is a quest_groups row with a
+-- crew_id, so joining, finishing and bonus XP work as in one-time groups. The
+-- longest-standing member manages the crew, so there is no owner to lose.
+CREATE TABLE IF NOT EXISTS crews (
+  id         uuid PRIMARY KEY,
+  code       text NOT NULL UNIQUE,
+  name       text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS crew_members (
+  crew_id   uuid NOT NULL REFERENCES crews(id) ON DELETE CASCADE,
+  user_id   uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  joined_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (crew_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS crew_members_user ON crew_members (user_id);
+ALTER TABLE quest_groups ADD COLUMN IF NOT EXISTS crew_id uuid REFERENCES crews(id) ON DELETE CASCADE;
+-- One crew quest a day.
+CREATE UNIQUE INDEX IF NOT EXISTS quest_groups_crew_day ON quest_groups (crew_id, day);
+-- Weeks (their Monday) in which a crew finished a quest together. Kept apart
+-- from completions, so the streak survives a member leaving.
+CREATE TABLE IF NOT EXISTS crew_weeks (
+  crew_id uuid NOT NULL REFERENCES crews(id) ON DELETE CASCADE,
+  week    date NOT NULL,
+  PRIMARY KEY (crew_id, week)
+);
+-- Photos members chose to share with their crew, one per quest. The file stays
+-- in the member's own folder. Leaving the crew or deleting the account removes
+-- the group_members row and with it the share.
+CREATE TABLE IF NOT EXISTS group_photos (
+  group_id  uuid NOT NULL,
+  member_id uuid NOT NULL,
+  photo_id  uuid NOT NULL,
+  PRIMARY KEY (group_id, member_id),
+  FOREIGN KEY (group_id, member_id) REFERENCES group_members (group_id, user_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS push_subscriptions (
   endpoint   text PRIMARY KEY,
   user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -164,6 +201,10 @@ ALTER TABLE feedback ENABLE ROW LEVEL SECURITY;
 ALTER TABLE quest_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE group_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE push_subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE crews ENABLE ROW LEVEL SECURITY;
+ALTER TABLE crew_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE crew_weeks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE group_photos ENABLE ROW LEVEL SECURITY;
 ALTER TABLE stripe_events ENABLE ROW LEVEL SECURITY;
 `;
 
@@ -172,6 +213,9 @@ ALTER TABLE stripe_events ENABLE ROW LEVEL SECURITY;
 // request. Each statement is idempotent, so stopping halfway is safe. Lines
 // inside a DO block are indented or start with END, so this doesn't split them.
 const SCHEMA_STATEMENTS = SCHEMA.split(/;\n(?! |END )/).filter((s) => s.trim());
+
+// Group quests can be finished this many days after the day they started.
+export const GROUP_OPEN_DAYS = 2;
 
 // Daily lists older than this are deleted when a new one is saved.
 const DAILY_KEEP_DAYS = 7;
@@ -198,6 +242,8 @@ class MemoryDb {
   groups = new Map(); // id -> group
   members = new Map(); // groupId -> Map(userId -> joinedAt)
   pushSubs = new Map(); // endpoint -> { userId, endpoint, keys }
+  crews = new Map(); // id -> { id, code, name, createdAt, members: Map(userId -> joinedAt), weeks: Set }
+  groupPhotos = new Map(); // `${groupId}:${userId}` -> { groupId, userId, photoId }
   billingSeq = new Map(); // userId -> { next, applied }
   stripeEvents = new Set();
 
@@ -257,14 +303,10 @@ class MemoryDb {
     for (const map of [this.loginTokens, this.feedback, this.pushSubs]) {
       for (const [key, v] of map) if (v.userId === id) map.delete(key);
     }
-    for (const g of this.groups.values()) {
-      const m = this.members.get(g.id);
-      m.delete(id);
+    for (const c of [...this.crews.values()]) await this.leaveCrew(c.id, id);
+    for (const g of [...this.groups.values()]) {
+      this.#dropGroupMember(g.id, id);
       if (g.ownerId === id) g.ownerId = null;
-      if (!m.size) {
-        this.groups.delete(g.id);
-        this.members.delete(g.id);
-      }
     }
     this.emailTokens.delete(id);
     this.completions.delete(id);
@@ -362,8 +404,16 @@ class MemoryDb {
   }
 
   // ---------- groups ----------
+  #dropGroupMember(groupId, userId) {
+    const m = this.members.get(groupId);
+    m.delete(userId);
+    this.groupPhotos.delete(`${groupId}:${userId}`);
+    if (m.size) return;
+    this.groups.delete(groupId);
+    this.members.delete(groupId);
+  }
   async createGroup({ ownerId, questId, day, code }) {
-    const group = { id: randomUUID(), code, ownerId, questId, day, createdAt: new Date().toISOString() };
+    const group = { id: randomUUID(), code, ownerId, questId, day, crewId: null, createdAt: new Date().toISOString() };
     this.groups.set(group.id, group);
     this.members.set(group.id, new Map([[ownerId, group.createdAt]]));
     return { ...group };
@@ -373,7 +423,7 @@ class MemoryDb {
     return null;
   }
   async getGroupForQuest(ownerId, questId, day) {
-    for (const g of this.groups.values()) if (g.ownerId === ownerId && g.questId === questId && g.day === day) return { ...g };
+    for (const g of this.groups.values()) if (!g.crewId && g.ownerId === ownerId && g.questId === questId && g.day === day) return { ...g };
     return null;
   }
   async addGroupMember(groupId, userId, maxMembers = Infinity) {
@@ -384,7 +434,13 @@ class MemoryDb {
     m.set(userId, new Date().toISOString());
     return true;
   }
-  /** Members with whether they completed the quest on or after the group's day. */
+  // The completion that counts for a group: made after the group started (its
+  // day, or its moment for members whose local date is still a day behind) and
+  // before the group closed.
+  #groupCompletion(g, userId) {
+    return this.#rows(userId).find((c) => c.questId === g.questId && (c.day >= g.day || c.createdAt >= g.createdAt) && c.day <= addDays(g.day, GROUP_OPEN_DAYS));
+  }
+  /** Members with whether they completed the quest while the group was open. */
   async groupMembers(groupId) {
     const g = this.groups.get(groupId);
     const m = this.members.get(groupId);
@@ -392,13 +448,120 @@ class MemoryDb {
     return [...m.entries()].sort((a, b) => a[1].localeCompare(b[1])).map(([userId]) => ({
       userId,
       name: this.users.get(userId)?.name ?? 'Someone',
-      done: this.#rows(userId).some((c) => c.questId === g.questId && c.day >= g.day),
+      done: Boolean(this.#groupCompletion(g, userId)),
     }));
   }
   async listUserGroups(userId, sinceDay) {
     const out = [];
     for (const g of this.groups.values()) if (g.day >= sinceDay && this.members.get(g.id)?.has(userId)) out.push({ ...g });
     return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  // ---------- crews ----------
+  async createCrew({ userId, name, code }, maxCrews = Infinity) {
+    if (this.#crewCount(userId) >= maxCrews) return null;
+    const crew = { id: randomUUID(), code, name, createdAt: new Date().toISOString() };
+    this.crews.set(crew.id, { ...crew, members: new Map([[userId, crew.createdAt]]), weeks: new Set() });
+    return crew;
+  }
+  #crewCount(userId) {
+    return [...this.crews.values()].filter((c) => c.members.has(userId)).length;
+  }
+  #crew(c) {
+    return c ? { id: c.id, code: c.code, name: c.name, createdAt: c.createdAt } : null;
+  }
+  async getCrew(id) {
+    return this.#crew(this.crews.get(id));
+  }
+  async getCrewByCode(code) {
+    return this.#crew([...this.crews.values()].find((c) => c.code === code));
+  }
+  async listUserCrews(userId) {
+    return [...this.crews.values()].filter((c) => c.members.has(userId)).map((c) => this.#crew(c));
+  }
+  /** Longest-standing first: that member manages the crew. */
+  async crewMembers(crewId) {
+    return [...(this.crews.get(crewId)?.members ?? [])].map(([userId]) => {
+      const u = this.users.get(userId);
+      return { userId, name: u.name, plan: u.plan };
+    });
+  }
+  async crewWeeks(crewId) {
+    return [...(this.crews.get(crewId)?.weeks ?? [])];
+  }
+  async addCrewWeek(crewId, week) {
+    this.crews.get(crewId)?.weeks.add(week);
+  }
+  async setCrewCode(crewId, code) {
+    const c = this.crews.get(crewId);
+    if (c) c.code = code;
+  }
+  /** Joins the crew and its quests from `openSince` on. Returns 'ok', 'full', 'limit' (too many crews) or 'gone'. */
+  async joinCrew(crewId, userId, { maxMembers, maxCrews, openSince }) {
+    const c = this.crews.get(crewId);
+    if (!c) return 'gone';
+    if (c.members.has(userId)) return 'ok';
+    if (c.members.size >= maxMembers) return 'full';
+    if (this.#crewCount(userId) >= maxCrews) return 'limit';
+    const at = new Date().toISOString();
+    c.members.set(userId, at);
+    for (const g of this.groups.values()) if (g.crewId === crewId && g.day >= openSince) this.members.get(g.id).set(userId, at);
+    return 'ok';
+  }
+  /** Takes the member, their part in crew quests and their shared photos out. An empty crew goes too. */
+  async leaveCrew(crewId, userId) {
+    const c = this.crews.get(crewId);
+    if (!c?.members.delete(userId)) return false;
+    for (const g of [...this.groups.values()]) if (g.crewId === crewId) this.#dropGroupMember(g.id, userId);
+    if (!c.members.size) this.crews.delete(crewId);
+    return true;
+  }
+  /** Starts a quest for everyone in the crew. Null if the crew has one that day, or the starter left. */
+  async createCrewQuest({ crewId, ownerId, questId, day, code }) {
+    const c = this.crews.get(crewId);
+    if (!c?.members.has(ownerId)) return null;
+    for (const g of this.groups.values()) if (g.crewId === crewId && g.day === day) return null;
+    const group = { id: randomUUID(), code, ownerId, questId, day, crewId, createdAt: new Date().toISOString() };
+    this.groups.set(group.id, group);
+    this.members.set(group.id, new Map([...c.members.keys()].map((id) => [id, group.createdAt])));
+    return { ...group };
+  }
+  /** The crew's quests, newest first, with who did them and the photos they shared. */
+  async listCrewQuests(crewId, { sinceDay = '0001-01-01', limit = 100 } = {}) {
+    return [...this.groups.values()].filter((g) => g.crewId === crewId && g.day >= sinceDay)
+      .sort((a, b) => b.day.localeCompare(a.day)).slice(0, limit)
+      .map((g) => ({
+        ...g,
+        members: [...this.members.get(g.id).keys()].map((userId) => {
+          const done = this.#groupCompletion(g, userId);
+          const shared = this.groupPhotos.get(`${g.id}:${userId}`)?.photoId;
+          return {
+            userId, name: this.users.get(userId).name, doneDay: done?.day ?? null, photoId: done?.photoId ?? null,
+            // A share of a photo that was replaced since no longer counts.
+            sharedPhotoId: shared && shared === done?.photoId ? shared : null,
+          };
+        }),
+      }));
+  }
+  /** Share the member's current photo of a group quest. Returns its id, or null if there is none. */
+  async shareGroupPhoto(groupId, userId) {
+    const g = this.groups.get(groupId);
+    const photoId = this.members.get(groupId)?.has(userId) ? this.#groupCompletion(g, userId)?.photoId : null;
+    if (!photoId) return null;
+    this.groupPhotos.set(`${groupId}:${userId}`, { groupId, userId, photoId });
+    return photoId;
+  }
+  async unshareGroupPhoto(groupId, userId) {
+    this.groupPhotos.delete(`${groupId}:${userId}`);
+  }
+  /** The member who shares this photo with the crew, or null. */
+  async crewPhotoOwner(crewId, photoId) {
+    for (const p of this.groupPhotos.values()) {
+      if (p.photoId !== photoId) continue;
+      const g = this.groups.get(p.groupId);
+      if (g?.crewId === crewId && this.#groupCompletion(g, p.userId)?.photoId === photoId) return p.userId;
+    }
+    return null;
   }
 
   // ---------- web push ----------
@@ -507,7 +670,10 @@ const rowToUser = (r) =>
     createdAt: r.created_at.toISOString(),
   };
 
-const rowToGroup = (r) => r && { id: r.id, code: r.code, ownerId: r.owner_id, questId: r.quest_id, day: isoDay(r.day), createdAt: r.created_at.toISOString() };
+const rowToGroup = (r) => r && { id: r.id, code: r.code, ownerId: r.owner_id, questId: r.quest_id, day: isoDay(r.day), crewId: r.crew_id, createdAt: r.created_at.toISOString() };
+const rowToCrew = (r) => (r ? { id: r.id, code: r.code, name: r.name, createdAt: r.created_at.toISOString() } : null);
+// Matches the completion (c) that counts for a group (g), as in MemoryDb.#groupCompletion.
+const GROUP_COMPLETION = `c.quest_id = g.quest_id AND (c.day >= g.day OR c.created_at >= g.created_at) AND c.day <= g.day + ${GROUP_OPEN_DAYS}`;
 
 class PostgresDb {
   constructor(url) {
@@ -581,6 +747,12 @@ class PostgresDb {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      // Crews before groups, the order joinCrew and createCrewQuest lock them in.
+      const { rows: crews } = await client.query(
+        'SELECT id FROM crews WHERE id IN (SELECT crew_id FROM crew_members WHERE user_id = $1) ORDER BY id FOR UPDATE',
+        [id],
+      );
+      for (const c of crews) await this.#leaveLockedCrew(client, c.id, id);
       // Lock the user's groups first (addGroupMember locks them too), so the
       // next statement sees anyone who was joining at the same moment.
       await client.query(
@@ -735,7 +907,7 @@ class PostgresDb {
     return rowToGroup(rows[0]) ?? null;
   }
   async getGroupForQuest(ownerId, questId, day) {
-    const { rows } = await this.pool.query('SELECT * FROM quest_groups WHERE owner_id = $1 AND quest_id = $2 AND day = $3 LIMIT 1', [ownerId, questId, day]);
+    const { rows } = await this.pool.query('SELECT * FROM quest_groups WHERE owner_id = $1 AND quest_id = $2 AND day = $3 AND crew_id IS NULL LIMIT 1', [ownerId, questId, day]);
     return rowToGroup(rows[0]) ?? null;
   }
   async addGroupMember(groupId, userId, maxMembers = 1000) {
@@ -773,7 +945,7 @@ class PostgresDb {
   async groupMembers(groupId) {
     const { rows } = await this.pool.query(
       `SELECT m.user_id, u.name, EXISTS (
-         SELECT 1 FROM completions c WHERE c.user_id = m.user_id AND c.quest_id = g.quest_id AND c.day >= g.day
+         SELECT 1 FROM completions c WHERE c.user_id = m.user_id AND ${GROUP_COMPLETION}
        ) AS done
        FROM group_members m JOIN quest_groups g ON g.id = m.group_id JOIN users u ON u.id = m.user_id
        WHERE m.group_id = $1 ORDER BY m.joined_at`,
@@ -788,6 +960,152 @@ class PostgresDb {
       [userId, sinceDay],
     );
     return rows.map(rowToGroup);
+  }
+
+  // ---------- crews ----------
+  async #tx(fn) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+  // Locks the user, so parallel requests can't both take the last crew.
+  async #crewCount(client, userId) {
+    await client.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    return (await client.query('SELECT count(*)::int AS n FROM crew_members WHERE user_id = $1', [userId])).rows[0].n;
+  }
+  async createCrew({ userId, name, code }, maxCrews = 1000) {
+    return this.#tx(async (client) => {
+      if ((await this.#crewCount(client, userId)) >= maxCrews) return null;
+      const { rows } = await client.query('INSERT INTO crews (id, code, name) VALUES ($1, $2, $3) RETURNING *', [randomUUID(), code, name]);
+      await client.query('INSERT INTO crew_members (crew_id, user_id) VALUES ($1, $2)', [rows[0].id, userId]);
+      return rowToCrew(rows[0]);
+    });
+  }
+  async getCrew(id) {
+    return rowToCrew((await this.pool.query('SELECT * FROM crews WHERE id = $1', [id])).rows[0]);
+  }
+  async getCrewByCode(code) {
+    return rowToCrew((await this.pool.query('SELECT * FROM crews WHERE code = $1', [code])).rows[0]);
+  }
+  async listUserCrews(userId) {
+    const { rows } = await this.pool.query(
+      'SELECT c.* FROM crews c JOIN crew_members m ON m.crew_id = c.id WHERE m.user_id = $1 ORDER BY c.created_at',
+      [userId],
+    );
+    return rows.map(rowToCrew);
+  }
+  async crewMembers(crewId) {
+    const { rows } = await this.pool.query(
+      'SELECT m.user_id, u.name, u.plan FROM crew_members m JOIN users u ON u.id = m.user_id WHERE m.crew_id = $1 ORDER BY m.joined_at, m.user_id',
+      [crewId],
+    );
+    return rows.map((r) => ({ userId: r.user_id, name: r.name, plan: r.plan }));
+  }
+  async crewWeeks(crewId) {
+    return (await this.pool.query('SELECT week FROM crew_weeks WHERE crew_id = $1', [crewId])).rows.map((r) => isoDay(r.week));
+  }
+  async addCrewWeek(crewId, week) {
+    // Selecting from crews instead of inserting the id: the crew may be gone.
+    await this.pool.query('INSERT INTO crew_weeks (crew_id, week) SELECT id, $2::date FROM crews WHERE id = $1 ON CONFLICT DO NOTHING', [crewId, week]);
+  }
+  async setCrewCode(crewId, code) {
+    await this.pool.query('UPDATE crews SET code = $2 WHERE id = $1', [crewId, code]);
+  }
+  async joinCrew(crewId, userId, { maxMembers, maxCrews, openSince }) {
+    return this.#tx(async (client) => {
+      if (!(await client.query('SELECT 1 FROM crews WHERE id = $1 FOR UPDATE', [crewId])).rowCount) return 'gone';
+      const { rows } = await client.query('SELECT user_id FROM crew_members WHERE crew_id = $1', [crewId]);
+      if (rows.some((r) => r.user_id === userId)) return 'ok';
+      if (rows.length >= maxMembers) return 'full';
+      if ((await this.#crewCount(client, userId)) >= maxCrews) return 'limit';
+      await client.query('INSERT INTO crew_members (crew_id, user_id) VALUES ($1, $2)', [crewId, userId]);
+      await client.query(
+        'INSERT INTO group_members (group_id, user_id) SELECT id, $2::uuid FROM quest_groups WHERE crew_id = $1 AND day >= $3 ON CONFLICT DO NOTHING',
+        [crewId, userId, openSince],
+      );
+      return 'ok';
+    });
+  }
+  async #leaveLockedCrew(client, crewId, userId) {
+    const { rowCount } = await client.query('DELETE FROM crew_members WHERE crew_id = $1 AND user_id = $2', [crewId, userId]);
+    // group_photos rows cascade from group_members, quest_groups from crews.
+    await client.query('DELETE FROM group_members WHERE user_id = $2 AND group_id IN (SELECT id FROM quest_groups WHERE crew_id = $1)', [crewId, userId]);
+    await client.query('DELETE FROM quest_groups g WHERE crew_id = $1 AND NOT EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = g.id)', [crewId]);
+    await client.query('DELETE FROM crews c WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM crew_members m WHERE m.crew_id = c.id)', [crewId]);
+    return rowCount > 0;
+  }
+  async leaveCrew(crewId, userId) {
+    return this.#tx(async (client) => {
+      await client.query('SELECT 1 FROM crews WHERE id = $1 FOR UPDATE', [crewId]);
+      return this.#leaveLockedCrew(client, crewId, userId);
+    });
+  }
+  async createCrewQuest({ crewId, ownerId, questId, day, code }) {
+    return this.#tx(async (client) => {
+      await client.query('SELECT 1 FROM crews WHERE id = $1 FOR UPDATE', [crewId]);
+      const { rows } = await client.query(
+        `INSERT INTO quest_groups (id, code, owner_id, quest_id, day, crew_id)
+         SELECT $1::uuid, $2, user_id, $4, $5::date, crew_id FROM crew_members WHERE crew_id = $6 AND user_id = $3
+         ON CONFLICT (crew_id, day) DO NOTHING RETURNING *`,
+        [randomUUID(), code, ownerId, questId, day, crewId],
+      );
+      if (!rows.length) return null;
+      await client.query('INSERT INTO group_members (group_id, user_id) SELECT $1::uuid, user_id FROM crew_members WHERE crew_id = $2', [rows[0].id, crewId]);
+      return rowToGroup(rows[0]);
+    });
+  }
+  async listCrewQuests(crewId, { sinceDay = '0001-01-01', limit = 100 } = {}) {
+    const { rows } = await this.pool.query(
+      `SELECT g.*, m.user_id, u.name, c.day AS done_day, c.photo_id, p.photo_id AS shared_photo_id
+       FROM (SELECT * FROM quest_groups WHERE crew_id = $1 AND day >= $2 ORDER BY day DESC LIMIT $3) g
+       JOIN group_members m ON m.group_id = g.id
+       JOIN users u ON u.id = m.user_id
+       LEFT JOIN LATERAL (
+         SELECT c.day, c.photo_id FROM completions c WHERE c.user_id = m.user_id AND ${GROUP_COMPLETION} ORDER BY c.created_at LIMIT 1
+       ) c ON true
+       LEFT JOIN group_photos p ON p.group_id = g.id AND p.member_id = m.user_id AND p.photo_id = c.photo_id
+       ORDER BY g.day DESC, m.joined_at, m.user_id`,
+      [crewId, sinceDay, limit],
+    );
+    const groups = new Map();
+    for (const r of rows) {
+      if (!groups.has(r.id)) groups.set(r.id, { ...rowToGroup(r), members: [] });
+      groups.get(r.id).members.push({ userId: r.user_id, name: r.name, doneDay: isoDay(r.done_day), photoId: r.photo_id, sharedPhotoId: r.shared_photo_id });
+    }
+    return [...groups.values()];
+  }
+  async shareGroupPhoto(groupId, userId) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO group_photos (group_id, member_id, photo_id)
+       SELECT g.id, m.user_id, c.photo_id FROM quest_groups g
+       JOIN group_members m ON m.group_id = g.id AND m.user_id = $2
+       JOIN completions c ON c.user_id = m.user_id AND ${GROUP_COMPLETION}
+       WHERE g.id = $1 AND c.photo_id IS NOT NULL ORDER BY c.created_at LIMIT 1
+       ON CONFLICT (group_id, member_id) DO UPDATE SET photo_id = EXCLUDED.photo_id RETURNING photo_id`,
+      [groupId, userId],
+    );
+    return rows[0]?.photo_id ?? null;
+  }
+  async unshareGroupPhoto(groupId, userId) {
+    await this.pool.query('DELETE FROM group_photos WHERE group_id = $1 AND member_id = $2', [groupId, userId]);
+  }
+  async crewPhotoOwner(crewId, photoId) {
+    const { rows } = await this.pool.query(
+      `SELECT p.member_id FROM group_photos p JOIN quest_groups g ON g.id = p.group_id
+       JOIN completions c ON c.user_id = p.member_id AND c.photo_id = p.photo_id
+       WHERE g.crew_id = $1 AND p.photo_id = $2`,
+      [crewId, photoId],
+    );
+    return rows[0]?.member_id ?? null;
   }
 
   // ---------- web push ----------
