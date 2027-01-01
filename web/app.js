@@ -388,11 +388,11 @@ async function submitQuiz() {
   $('#signup-name').focus();
 }
 
-// With payments on, a paid plan continues to Stripe after the account is made.
+// With payments on, a paid plan continues to payment after the account is made.
 const pendingOffer = () => offers().find((o) => o.key === state.pendingOffer) ?? offers()[0];
 const paysAtSignup = () => Boolean(state.meta.payments && pendingOffer().interval);
 function signupCopy() {
-  if (state.meta.payments) $('#signup-pay-note').textContent = paysAtSignup() ? 'You pay on Stripe\'s page next. Cancel any time.' : 'The free pass needs no card.';
+  if (state.meta.payments) $('#signup-pay-note').textContent = paysAtSignup() ? 'You pay in Paddle\'s form next. Tax may be added, depending on your country. Cancel any time.' : 'The free pass needs no card.';
   $('#signup-submit').textContent = paysAtSignup() ? 'Continue to payment' : 'Reveal my quests';
 }
 
@@ -1450,34 +1450,39 @@ async function togglePush(on) {
   }
 }
 
-// ---------- payments (only when the server has Stripe set up) ----------
-/** Ask the API for a Stripe page and go there. */
+// ---------- payments (only when the server has Paddle set up) ----------
+/** Ask the API for a payment page and go there. */
 async function goToBilling(path, body) {
   const { url } = await api(me(path), { method: 'POST', body });
   location.assign(url);
 }
 
+const isPaid = (u) => ['active', 'trialing'].includes(u.billing?.status);
+const fmtDate = (d) => new Date(d).toLocaleDateString([], { day: 'numeric', month: 'long' });
+
 function billingNote(billing) {
   if (!billing) return '';
-  if (billing.cancelsAt) return `Your paid pass ends on ${new Date(billing.cancelsAt).toLocaleDateString([], { day: 'numeric', month: 'long' })}.`;
-  return ['active', 'trialing'].includes(billing.status) ? '' : 'Your last payment didn\'t go through. Update your card under Manage billing to get your pass back.';
+  if (billing.cancelsAt) return `Your paid pass ends on ${fmtDate(billing.cancelsAt)}.`;
+  return ['active', 'trialing'].includes(billing.status) ? '' : 'Your last payment didn\'t go through. Change your card under Change plan to get it back.';
 }
 
-// Back from Stripe. The plan changes when Stripe's webhook reaches the API,
+// Back from the payment page. The plan changes when Paddle's webhook reaches the API,
 // usually within seconds, so check for a short while.
 async function afterBilling(result) {
   if (!state.user) return;
   if (result === 'cancelled') return toast('Checkout closed. Nothing was charged.');
+  if (result === 'card-closed') return toast('Your card is unchanged.');
+  // A new card only changes the pass if a renewal had failed.
+  if (result === 'card' && isPaid(state.user)) return toast('Your card is updated');
   const key = (u) => JSON.stringify([u.plan, u.billing]);
   const before = key(state.user);
-  const paid = (u) => ['active', 'trialing'].includes(u.billing?.status);
   const bought = result === 'success';
-  if (bought && !paid(state.user)) toast('Payment received. Setting up your pass…');
+  if (bought && !isPaid(state.user)) toast('Payment received. Setting up your pass…');
   for (let i = 0; i < (bought ? 20 : 6); i++) {
     let user;
     try { user = await api(me('/billing')); } catch { user = null; }
     if (!state.user) return; // signed out meanwhile
-    if (user && (key(user) !== before || (bought && paid(user)))) {
+    if (user && (key(user) !== before || (bought && isPaid(user)))) {
       state.user = user;
       await refreshDashboard();
       const name = state.plans.find((p) => p.id === user.plan)?.name;
@@ -1488,32 +1493,106 @@ async function afterBilling(result) {
   if (bought) toast('Your payment is still being confirmed. Reload in a minute.');
 }
 
+/** An amount in the currency's smallest unit, as Paddle gives it. */
+function paddleSum(amount, currency) {
+  const f = new Intl.NumberFormat([], { style: 'currency', currency });
+  return f.format(Number(amount) / 10 ** f.resolvedOptions().maximumFractionDigits);
+}
+
+/** Ask inside the plans dialog. Resolves to true only for the confirm button. */
+function confirmPlan(text, yes, no = 'Back') {
+  const box = $('#plans-confirm');
+  const main = $('#plans-main');
+  return new Promise((resolve) => {
+    const finish = (answer) => {
+      box.hidden = true;
+      main.hidden = false;
+      $('#plans-dialog').removeEventListener('close', closed);
+      resolve(answer);
+    };
+    const closed = () => finish(false);
+    $('#plans-dialog').addEventListener('close', closed);
+    $('#plans-confirm-text').textContent = text;
+    Object.assign($('#plans-confirm-yes'), { textContent: yes, onclick: () => finish(true) });
+    Object.assign($('#plans-confirm-no'), { textContent: no, onclick: () => finish(false) });
+    main.hidden = true;
+    box.hidden = false;
+    $('#plans-confirm-no').focus();
+  });
+}
+
+async function cancelPass() {
+  const text = isPaid(state.user)
+    ? 'Cancel your paid pass? You keep it until the end of the time you paid for, then move to the free pass. You won\'t be charged again.'
+    : 'Cancel your paid pass? It ends now and the failed payment won\'t be tried again.';
+  if (!await confirmPlan(text, 'Cancel my pass', 'Don\'t cancel')) return;
+  state.user = await api(me('/billing/cancel'), { method: 'POST' });
+  const { billing } = state.user;
+  toast(billing?.cancelsAt ? `Cancelled. Your pass ends on ${fmtDate(billing.cancelsAt)}.` : 'Cancelled. You\'re on the free pass now.');
+}
+
+async function keepPass() {
+  state.user = await api(me('/billing/keep'), { method: 'POST' });
+  toast('Your pass stays on');
+}
+
+async function switchPass(o) {
+  const p = await api(me('/billing/switch/preview'), { method: 'POST', body: { interval: o.interval } });
+  const sum = paddleSum(p.amount, p.currency);
+  const cost = p.action === 'credit' ? `You pay nothing now. ${sum} you already paid counts toward your next payments.` : `You pay ${sum} now, with the unused part of your current pass taken off.`;
+  if (!await confirmPlan(`Switch to ${o.price}? ${cost}`, p.action === 'credit' ? 'Switch' : `Pay ${sum}`)) return;
+  state.user = await api(me('/billing/switch'), { method: 'POST', body: { interval: o.interval } });
+  toast(`You now pay ${o.interval === 'year' ? 'yearly' : 'monthly'}`);
+}
+
 function openPlans() {
   const box = $('#plans-dialog-list');
-  $('#plans-manage').hidden = !state.user.billing;
-  const note = billingNote(state.user.billing);
-  $('#plans-dialog-note').textContent = note;
-  $('#plans-dialog-note').hidden = !note;
   const isCurrent = (o) => {
     const { plan, billing } = state.user;
     if (o.plan.id !== plan) return false;
     // With payments on, a pass kept from demo mode matches neither price.
     return !o.interval || !state.meta.payments || billing?.interval === o.interval;
   };
-  const render = () => box.replaceChildren(...offers().map((o) => el('button', {
-    type: 'button', class: `plan-opt${isCurrent(o) ? ' current' : ''}`, 'aria-pressed': String(isCurrent(o)),
-    onclick: async () => {
-      if (isCurrent(o)) return;
-      try {
-        if (state.meta.payments && o.interval) return await goToBilling('/billing/checkout', { interval: o.interval });
-        if (state.user.billing) return await goToBilling('/billing/portal', { cancel: true });
-        state.user = await api(me('/plan'), { method: 'PUT', body: { plan: o.plan.id } });
-        toast(`You're on ${o.plan.name} now`);
+  let busy = false;
+  /** Run one change; a second click waits for the first. */
+  const act = async (fn) => {
+    if (busy) return;
+    busy = true;
+    try {
+      const before = state.user;
+      await fn();
+      if (state.user !== before) {
         render();
         await refreshDashboard();
-      } catch (e) { toast(e.message); }
-    },
-  }, offerText(o, state.today?.capacity), el('span', { class: 'po-price', text: isCurrent(o) ? 'Current' : o.price }))));
+      }
+    } catch (e) { toast(e.message); }
+    busy = false;
+  };
+  const pick = async (o) => {
+    if (isCurrent(o)) return;
+    const { billing } = state.user;
+    if (!state.meta.payments || (!o.interval && !billing)) {
+      state.user = await api(me('/plan'), { method: 'PUT', body: { plan: o.plan.id } });
+      toast(`You're on ${o.plan.name} now`);
+    } else if (!o.interval) {
+      await (billing.cancelsAt ? toast(billingNote(billing)) : cancelPass());
+    } else if (isPaid(state.user)) await switchPass(o);
+    else await goToBilling('/billing/checkout', { interval: o.interval });
+  };
+  const render = () => {
+    const { billing } = state.user;
+    const note = billingNote(billing);
+    $('#plans-dialog-note').textContent = note;
+    $('#plans-dialog-note').hidden = !note;
+    $('#plans-card').hidden = !billing || billing.status === 'paused';
+    $('#plans-cancel').hidden = !billing;
+    $('#plans-cancel').textContent = billing?.cancelsAt ? 'Keep my pass' : 'Cancel pass';
+    box.replaceChildren(...offers().map((o) => el('button', {
+      type: 'button', class: `plan-opt${isCurrent(o) ? ' current' : ''}`, 'aria-pressed': String(isCurrent(o)), onclick: () => act(() => pick(o)),
+    }, offerText(o, state.today?.capacity), el('span', { class: 'po-price', text: isCurrent(o) ? 'Current' : o.price }))));
+  };
+  $('#plans-card').onclick = () => act(() => goToBilling('/billing/card'));
+  $('#plans-cancel').onclick = () => act(() => (state.user.billing.cancelsAt ? keepPass() : cancelPass()));
   render();
   $('#plans-dialog').showModal();
 }
@@ -1606,7 +1685,6 @@ function wire() {
   $('#signup-cancel').addEventListener('click', () => $('#signup').close());
   $('#signup').addEventListener('close', () => { $('#signup-to-signin').hidden = true; });
   $('#plans-dialog-close').addEventListener('click', () => $('#plans-dialog').close());
-  $('#plans-manage').addEventListener('click', () => goToBilling('/billing/portal', {}).catch((e) => toast(e.message)));
   for (const b of ['#side-profile', '#tab-profile']) $(b).addEventListener('click', () => goQuiz({ editing: true }));
   $('#side-signout').addEventListener('click', signOut);
   $('#gallery-more').addEventListener('click', () => { state.galleryMax += 12; renderGallery(); });
@@ -1634,7 +1712,7 @@ async function init() {
   renderPricing();
   renderHero();
 
-  // Links from emails and invites, and returns from Stripe: ?login=TOKEN,
+  // Links from emails and invites, and returns from a payment: ?login=TOKEN,
   // ?confirm=TOKEN (a new email), ?join=CODE, ?crew=CODE, ?billing=success. Strip them from
   // the address bar right away so they don't end up in history or shares.
   const params = new URLSearchParams(location.search);

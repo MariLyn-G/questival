@@ -36,15 +36,17 @@ services:
         sync: false
       - key: VAPID_SUBJECT
         sync: false
-      # Optional: payments (Stripe). Set all four, or none for demo mode where
+      # Optional: payments (Paddle). Set all five, or none for demo mode where
       # the paid plan is free. See "Payments" in README.md.
-      - key: STRIPE_SECRET_KEY
+      - key: PADDLE_API_KEY # pdl_live_apikey_... or pdl_sdbx_apikey_...
         sync: false
-      - key: STRIPE_WEBHOOK_SECRET # whsec_..., from the webhook endpoint
+      - key: PADDLE_CLIENT_TOKEN # live_... or test_...
         sync: false
-      - key: STRIPE_PRICE_MONTHLY # price_...
+      - key: PADDLE_WEBHOOK_SECRET # pdl_ntfset_..., from the notification destination
         sync: false
-      - key: STRIPE_PRICE_YEARLY # price_...
+      - key: PADDLE_PRICE_MONTHLY # pri_...
+        sync: false
+      - key: PADDLE_PRICE_YEARLY # pri_...
         sync: false
       - key: DATABASE_URL
         sync: false

@@ -43,6 +43,14 @@ function edgeGuard(secret) {
   };
 }
 
+// The payment page runs Paddle's script and form, and opens bank pop-ups.
+// The same values are in web/_headers and deploy/nginx.conf.
+export const PAY_PAGE_HEADERS = {
+  'content-security-policy': "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; form-action 'self'; script-src 'self' https://cdn.paddle.com; script-src-attr 'none'; connect-src 'self' https://*.paddle.com; frame-src https://*.paddle.com; img-src 'self' data: https://*.paddle.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://*.paddle.com; font-src https://fonts.gstatic.com https://*.paddle.com",
+  'cross-origin-opener-policy': 'same-origin-allow-popups',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+};
+
 export async function buildApp({
   db = createDb(),
   cache = createCache(),
@@ -62,7 +70,7 @@ export async function buildApp({
   appUrl = process.env.APP_URL || `http://localhost:${process.env.PORT ?? 3000}`,
   cronSecret = process.env.CRON_SECRET || null,
   ownerEmail = process.env.OWNER_EMAIL || null, // who may see /stats.html
-  billing = createBilling(), // null (demo mode) unless the STRIPE_* variables are set
+  billing = createBilling(), // null (demo mode) unless the PADDLE_* variables are set
   secureCookies = process.env.NODE_ENV === 'production',
 } = {}) {
   const app = Fastify({
@@ -132,7 +140,12 @@ export async function buildApp({
   await app.register(api, { prefix: '/api', service, secureCookies, cronSecret });
 
   if (serveStatic && fs.existsSync(WEB_DIR)) {
-    await app.register(fastifyStatic, { root: WEB_DIR, maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0 });
+    await app.register(fastifyStatic, {
+      root: WEB_DIR,
+      maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0,
+      extensions: ['html'], // /terms serves terms.html, as on Cloudflare
+      setHeaders: (reply, file) => { if (path.basename(file) === 'pay.html') reply.headers(PAY_PAGE_HEADERS); },
+    });
   }
 
   app.addHook('onClose', async () => {

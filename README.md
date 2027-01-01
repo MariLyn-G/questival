@@ -95,7 +95,7 @@ One-time setup:
 1. **Secrets:** run `openssl rand -hex 32` twice and keep the outputs for `EDGE_SECRET` and `CRON_SECRET` (steps 3 and 4).
 2. **Database:** Supabase project → Connect → Session pooler URI (port 5432, not the transaction pooler: startup migrations take an advisory lock). Add `?sslmode=require&uselibpqcompat=true`.
 3. **API:** Render → New → Blueprint → this repo. `render.yaml` defines the service; fill in `EDGE_SECRET`, `CRON_SECRET`, `APP_URL` (the site's address, used in sign-in and invite links), `DATABASE_URL`, `PHOTO_S3_ENDPOINT` (`https://<account-id>.r2.cloudflarestorage.com`), `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` (an R2 API token with Object Read & Write on the `questival-photos` bucket only). Note the service URL, e.g. `https://questival-api.onrender.com`.
-   For payments see [Payments](#payments); leave the `STRIPE_*` values empty for demo mode.
+   For payments see [Payments](#payments); leave the `PADDLE_*` values empty for demo mode.
    For email (sign-in links and reminders) add `RESEND_API_KEY` and `MAIL_FROM` (a sender on a domain verified in Resend; the free plan sends 100 a day). For push reminders run `npx web-push generate-vapid-keys` and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` (`mailto:you@…`). Both are optional: without them the matching options are hidden or noted in Settings.
 4. **Site:** GitHub repository secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `API_ORIGIN` (the Render URL), `EDGE_SECRET` and `CRON_SECRET`, then run **Actions → Deploy to Cloudflare**. Or from your machine: `cd cloudflare && npm install && npx wrangler secret put API_ORIGIN && npx wrangler secret put EDGE_SECRET && npx wrangler deploy`.
 
@@ -160,10 +160,13 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | POST | `/api/cron/nudge` | Send due reminders. Needs `x-cron-secret` |
 | PUT | `/api/users/:id/preferences` | Update preferences (re-picks today's quests) |
 | PUT | `/api/users/:id/plan` | Change plan. With payments on, only back to free, and only without a subscription |
-| POST | `/api/users/:id/billing/checkout` | `{ interval: "month" \| "year" }` → `{ url }` of the Stripe page to buy Explorer, or to switch between monthly and yearly |
-| POST | `/api/users/:id/billing/portal` | `{ cancel? }` → `{ url }` of the Stripe customer portal |
+| POST | `/api/users/:id/billing/checkout` | `{ interval: "month" \| "year" }` → `{ url }` of the payment page, to buy Explorer or pay an overdue renewal |
+| POST | `/api/users/:id/billing/switch/preview` | `{ interval }` → `{ action: "charge" \| "credit", amount, currency }`, what switching costs now |
+| POST | `/api/users/:id/billing/switch` | `{ interval }` → profile, after switching between monthly and yearly |
+| POST | `/api/users/:id/billing/card` | → `{ url }` of the payment page, to change the card |
+| POST | `/api/users/:id/billing/cancel`, `/keep` | → profile, after cancelling at the end of the period, or taking that back |
 | GET | `/api/users/:id/billing` | Profile read straight from the database, polled after a payment |
-| POST | `/api/billing/webhook` | Stripe events. Needs a valid `Stripe-Signature` |
+| POST | `/api/billing/webhook` | Paddle events. Needs a valid `Paddle-Signature` |
 | PUT | `/api/users/:id/timezone` | Change time zone `{ timeZone }`, once every 7 days |
 | GET | `/api/users/:id/quests/today` | Today's personalised quests |
 | POST | `/api/users/:id/quests/reroll` | Reroll unfinished quests (paid plans) |
@@ -226,7 +229,7 @@ Accounts made before sign-in existed were identified by an id in the browser. Th
 
 ### Deleting an account
 
-Settings → Delete account, or `DELETE /api/users/:id`. It cancels the Stripe subscription at once (no refund) and deletes the Stripe customer, removes the photos (everything under the user's folder, on disk or in S3/R2), then the user row. Completions, daily lists, sessions, sign-in and email links, feedback, group memberships and push subscriptions cascade. If Stripe or photo storage is down the account stays, so the user can try again. Cached copies are cleared and a marker in the cache makes every request with an old cookie fail from that moment.
+Settings → Delete account, or `DELETE /api/users/:id`. It closes open checkouts and ends the Paddle subscription at once (no automatic refund), removes the photos (everything under the user's folder, on disk or in S3/R2), then the user row. Completions, daily lists, sessions, sign-in and email links, feedback, group memberships and push subscriptions cascade. If Paddle or photo storage is down the account stays, so the user can try again. Paddle, as the seller, keeps the customer and receipts. Cached copies are cleared and a marker in the cache makes every request with an old cookie fail from that moment.
 
 Group quests the user started stay for the other members, with no owner: invites then say "A friend". A group with nobody else in it is deleted. Crews work the same way, and photos the user shared leave the album.
 
@@ -242,33 +245,41 @@ Each opted-in user gets one reminder a day, by email, push or both, within 4 hou
 
 ## Payments
 
-Paid plans are Stripe subscriptions ([`server/src/billing.js`](server/src/billing.js)). Without the `STRIPE_*` variables the app is in demo mode: Explorer is free. With only some of them set, the server refuses to start.
+Paid plans are [Paddle](https://www.paddle.com) subscriptions ([`server/src/billing.js`](server/src/billing.js)). Paddle is the legal seller: it takes the payment, handles sales tax and sends receipts. Without the `PADDLE_*` variables the app is in demo mode: Explorer is free. With only some of them set, or a mix of sandbox and live ones, the server refuses to start.
 
 | Variable | Value |
 | --- | --- |
-| `STRIPE_SECRET_KEY` | `sk_test_...` in a sandbox, `sk_live_...` for real payments |
-| `STRIPE_WEBHOOK_SECRET` | `whsec_...` of the webhook endpoint |
-| `STRIPE_PRICE_MONTHLY`, `STRIPE_PRICE_YEARLY` | `price_...` ids |
+| `PADDLE_API_KEY` | `pdl_sdbx_apikey_...` in the sandbox, `pdl_live_apikey_...` for real payments. Secret |
+| `PADDLE_CLIENT_TOKEN` | `test_...` or `live_...`. Sent to the browser, which is what it is for |
+| `PADDLE_WEBHOOK_SECRET` | `pdl_ntfset_...` of the notification destination. Secret |
+| `PADDLE_PRICE_MONTHLY`, `PADDLE_PRICE_YEARLY` | `pri_...` ids |
 
-`APP_URL` must be the site's real address: Stripe sends people back to it.
+`APP_URL` must be the site's real address: people pay at `APP_URL/pay`.
 
-Set up (start in a Stripe sandbox, then repeat for live):
+Set up. Start in a [sandbox account](https://sandbox-vendors.paddle.com), which is separate and needs no approval, then repeat in the live account:
 
-1. Check that Stripe [opens accounts in your country](https://stripe.com/global).
-2. Create one product, Explorer, with two recurring prices: $4.99 monthly and $35 yearly. The amounts shown on the site come from `PLANS` in `server/src/engine/recommend.js`, so keep the two equal.
-3. Add a webhook endpoint at `https://<your site>/api/billing/webhook` (the site, not the Render address, which refuses requests that skip the Worker). Events: `checkout.session.completed`, `customer.subscription.created`, `.updated`, `.deleted`, `.paused`, `.resumed`, `invoice.paid`, `invoice.payment_failed`.
-4. In the customer portal settings, turn on cancelling and switching plans, and add both prices to the switch list. Save once even if you change nothing: the portal doesn't open before that.
-5. Set the four variables and deploy. Test with card `4242 4242 4242 4242`. Locally, `stripe listen --forward-to localhost:3000/api/billing/webhook` prints a webhook secret to use.
+1. **Website** (live only): Settings → Website approval. Submit the site's domain. Paddle looks for a description, prices, and the `/terms`, `/privacy` and `/refunds` pages.
+2. **Product**: Catalog → Products. One product, Explorer, tax category SaaS or standard digital goods, with two recurring prices: $4.99 every month and $35 every year, quantity limited to 1. The amounts on the site come from `PLANS` in `server/src/engine/recommend.js`, so keep the two equal.
+3. **Payment page**: Checkout → Checkout settings → Default payment link: `https://<your site>/pay`. Without it Paddle refuses every checkout.
+4. **Webhook**: Events → Notifications → New destination, type URL, `https://<your site>/api/billing/webhook` (the site, not the Render address, which refuses requests that skip the Worker). Choose all `subscription.*` events. Copy the secret key.
+5. **Keys**: Settings → Authentication. An API key with read and write for customers, transactions and subscriptions, and a client-side token. **API keys expire**, after 90 days by default and a year at most. When one expires, checkout, cancelling and plan updates stop, so pick a year and put the date in your calendar.
+6. **Failed payments**: in the subscription or Retain settings, choose how long Paddle retries and that it then cancels the subscription.
+7. Set the five variables and deploy. In the sandbox pay with card `4242 4242 4242 4242`, any future date and CVC `100`.
 
 How it behaves:
 
-- Only the webhook gives a paid plan. Each event makes the API ask Stripe for the customer's current subscriptions, so late, repeated or out-of-order events can't set a wrong plan. Handled event ids are kept for 30 days.
-- Cancelling in the portal keeps the plan until Stripe ends the subscription (by default, the end of the paid month or year), then the user is on free.
-- A failed renewal puts the user on free at once. The plan comes back when Stripe's retry or a new card succeeds.
-- To change a price: create the new price in Stripe, put its id first and keep the old one (`STRIPE_PRICE_YEARLY=price_new,price_old`), then update the amount in `PLANS`. People on the old price keep their plan. An active subscription with an unlisted price makes the webhook fail (visible in Stripe) instead of dropping the user to free.
+- A checkout only gives a paid plan through the webhook. Each `subscription.*` event makes the API ask Paddle for the user's current subscriptions, so late, repeated or out-of-order events can't set a wrong plan. Cancelling, keeping and switching ask the same way right after the change. Handled event ids are kept for 30 days.
+- Paddle has one customer per email address. Subscriptions are tied to an account by the user id in `custom_data`, not by the customer, so someone who signs up with another person's old email can't see or change their subscription. For the same reason the app doesn't link to Paddle's customer portal, which shows everything the customer ever bought.
+- Each user has one open checkout at a time, which later tries reuse, so two tabs can't both be paid.
+- Cancelling keeps the plan until the end of the paid month or year, then the user is on free. If a renewal is overdue, it ends at once.
+- A failed renewal puts the user on free at once. The plan comes back when Paddle's retry or a new card succeeds.
+- Switching between monthly and yearly is charged at once, minus the unused part of the current period. The user sees the amount first. If the charge fails, nothing changes.
+- To change a price: create the new price in Paddle, put its id first and keep the old one (`PADDLE_PRICE_YEARLY=pri_new,pri_old`), then update the amount in `PLANS`. People on the old price keep their plan. An active subscription with an unlisted price makes the webhook fail (visible in Paddle) instead of dropping the user to free.
+- A refund in Paddle doesn't end the subscription. The refund policy promises both, so cancel it there too.
 - There used to be a second paid plan, Legend. The startup migration moves its users to Explorer, and the API reads `legend` as `explorer`.
 - Users who picked the paid plan in demo mode keep it, free, after payments are turned on. To end that: `UPDATE users SET plan = 'free' WHERE plan <> 'free' AND billing_status IS NULL;`
-- A sleeping Render instance can miss the first delivery of an event. Stripe retries for up to 3 days (three times over a few hours in a sandbox).
+- Paddle waits 5 seconds for an answer, so a sleeping Render instance misses the first delivery of an event. Paddle retries for up to 2 days (three times within about a minute in the sandbox).
+- `/pay` is the only page that may load Paddle's script. Its security headers are in `web/_headers`, `deploy/nginx.conf` and `server/src/app.js`.
 
 ## Group quests, crews and share cards
 
@@ -300,6 +311,6 @@ Set `OWNER_EMAIL` on the API server to the email of your own account, then sign 
 
 ## Roadmap / known gaps
 
-- **Payments**: a refund or dispute in Stripe doesn't end the subscription; cancel it there too.
+- **Payments**: a refund or dispute in Paddle doesn't end the subscription; cancel it there too. A payment finished just as its account is deleted could start a subscription nobody owns. The API logs it as a warning.
 - **Reminders**: one hourly pass over all opted-in users; batch it or move it to a queue past a few thousand.
 - **Catalogue**: move quests to Postgres with an admin UI.

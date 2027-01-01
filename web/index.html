@@ -233,7 +233,7 @@
 
     <footer class="site-footer wrap">
       <span class="footer-brand">Questival</span>
-      <nav aria-label="Footer"><a href="#how">How it works</a><a href="#quests">Quests</a><a href="#hobbies">Hobbies</a><a href="#pricing">Pricing</a></nav>
+      <nav aria-label="Footer"><a href="#how">How it works</a><a href="#quests">Quests</a><a href="#hobbies">Hobbies</a><a href="#pricing">Pricing</a><a href="/terms">Terms</a><a href="/privacy">Privacy</a><a href="/refunds">Refunds</a></nav>
       <span>Quests are suggestions. Use your judgement and stay safe.</span>
     </footer>
   </div>
@@ -468,11 +468,21 @@
   <dialog id="plans-dialog" aria-labelledby="plans-dialog-title">
     <div class="dialog-body">
       <h2 id="plans-dialog-title">Change your pass</h2>
-      <p class="dialog-note" id="plans-dialog-note" hidden></p>
-      <div class="plan-pick" id="plans-dialog-list"></div>
-      <div class="dialog-actions">
-        <button type="button" class="btn btn-white btn-md btn3d" id="plans-manage" hidden>Manage billing</button>
-        <button type="button" class="btn btn-white btn-md btn3d" id="plans-dialog-close">Close</button>
+      <div id="plans-main" class="plans-step">
+        <p class="dialog-note" id="plans-dialog-note" hidden></p>
+        <div class="plan-pick" id="plans-dialog-list"></div>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-white btn-md btn3d" id="plans-cancel" hidden>Cancel pass</button>
+          <button type="button" class="btn btn-white btn-md btn3d" id="plans-card" hidden>Change card</button>
+          <button type="button" class="btn btn-white btn-md btn3d" id="plans-dialog-close">Close</button>
+        </div>
+      </div>
+      <div id="plans-confirm" class="plans-step" hidden>
+        <p id="plans-confirm-text" role="status"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-white btn-md btn3d" id="plans-confirm-no">Back</button>
+          <button type="button" class="btn btn-lime btn-md btn3d" id="plans-confirm-yes">Confirm</button>
+        </div>
       </div>
     </div>
   </dialog>
@@ -539,7 +549,7 @@
       <h2 id="delete-title">Delete your account?</h2>
       <p class="dialog-note">This erases your profile, quest log, notes, photos, XP, streak and reminders, and signs you out on every device. It can't be undone.</p>
       <p class="dialog-note">Group quests you started stay open for the friends who joined, without your name. Photos you shared with a crew leave its album.</p>
-      <p class="dialog-note" id="delete-billing" hidden>Your paid pass is cancelled right away. The time you already paid for isn't refunded.</p>
+      <p class="dialog-note" id="delete-billing" hidden>Your paid pass is cancelled right away. For a refund, ask within 14 days of paying: see the <a href="/refunds" target="_blank">refund policy</a>.</p>
       <label for="delete-confirm">Type DELETE to confirm<input name="confirm" id="delete-confirm" required autocapitalize="characters" spellcheck="false" /></label>
       <p class="error" id="delete-error" role="alert"></p>
       <div class="dialog-actions">

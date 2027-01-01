@@ -235,29 +235,31 @@ export default async function api(app, { service, secureCookies = false, cronSec
   }, async (req) => service.changePlan(req.params.id, req.body.plan));
 
   // ---------- payments ----------
-  // Each call makes several requests to Stripe.
+  // Each call makes several requests to Paddle.
   const billingLimit = { rateLimit: { max: 20, timeWindow: '15 minutes' } };
-
-  app.post('/users/:id/billing/checkout', {
+  const billingAction = (path, run, withInterval = false) => app.post(`/users/:id/billing/${path}`, {
     preHandler: self,
-    schema: { params: userIdParams, body: { type: 'object', required: ['interval'], additionalProperties: false, properties: { interval: { type: 'string', enum: ['month', 'year'] } } } },
+    schema: {
+      params: userIdParams,
+      ...(withInterval ? { body: { type: 'object', required: ['interval'], additionalProperties: false, properties: { interval: { type: 'string', enum: ['month', 'year'] } } } } : {}),
+    },
     config: billingLimit,
-  }, async (req) => service.checkout(req.params.id, req.body.interval));
-
-  app.post('/users/:id/billing/portal', {
-    preHandler: self,
-    schema: { params: userIdParams, body: { type: ['object', 'null'], additionalProperties: false, properties: { cancel: { type: 'boolean' } } } },
-    config: billingLimit,
-  }, async (req) => service.billingPortal(req.params.id, { cancel: req.body?.cancel ?? false }));
+  }, async (req) => run(req.params.id, req.body?.interval));
+  billingAction('checkout', service.checkout, true);
+  billingAction('switch/preview', service.previewSwitch, true);
+  billingAction('switch', service.switchInterval, true);
+  billingAction('card', service.changeCard);
+  billingAction('cancel', service.cancelPlan);
+  billingAction('keep', service.keepPlan);
 
   app.get('/users/:id/billing', { schema: { params: userIdParams }, preHandler: self }, async (req) => service.freshUser(req.params.id));
 
-  // Stripe signs the exact bytes it sends, so this route, and only this one,
-  // gets the body unparsed. Invoices can be larger than the usual 16 KB.
+  // Paddle signs the exact bytes it sends, so this route, and only this one,
+  // gets the body unparsed. Events can be larger than the usual 16 KB.
   await app.register(async (hook) => {
     hook.removeAllContentTypeParsers();
     hook.addContentTypeParser('*', { parseAs: 'buffer' }, (req, body, done) => done(null, body));
-    hook.post('/billing/webhook', { bodyLimit: 512 * 1024 }, async (req) => service.billingEvent(req.body ?? '', String(req.headers['stripe-signature'] ?? '')));
+    hook.post('/billing/webhook', { bodyLimit: 512 * 1024 }, async (req) => service.billingEvent(req.body ?? '', String(req.headers['paddle-signature'] ?? '')));
   });
 
   app.put('/users/:id/timezone', {
