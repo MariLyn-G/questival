@@ -60,6 +60,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS weekly_goal integer NOT NULL DEFAULT 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS goal_week date;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS nudge jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS last_nudge_day date;
+-- What already went out on a day when part of the reminder failed.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS nudge_sent jsonb;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS location jsonb;
 -- Group quest completions don't count toward the daily limit.
 ALTER TABLE completions ADD COLUMN IF NOT EXISTS group_id uuid;
@@ -133,7 +135,7 @@ export class EmailTakenError extends Error {}
 
 const USER_DEFAULTS = {
   plan: 'free', xp: 0, streak: 0, lastCompletedDay: null, streakFreezeDay: null, timeZoneChangedAt: null,
-  streakFreezes: 0, weeklyGoal: 3, goalWeek: null, nudge: {}, lastNudgeDay: null, location: null,
+  streakFreezes: 0, weeklyGoal: 3, goalWeek: null, nudge: {}, lastNudgeDay: null, nudgeSent: null, location: null,
 };
 
 class MemoryDb {
@@ -190,6 +192,14 @@ class MemoryDb {
   }
   async listUsersWithNudges() {
     return [...this.users.values()].filter((u) => u.nudge?.email || u.nudge?.push).map((u) => structuredClone(u));
+  }
+
+  /** Turns off email reminders and leaves the other reminder settings alone. */
+  async disableEmailNudge(id) {
+    const u = this.users.get(id);
+    if (!u) return null;
+    u.nudge = { ...u.nudge, email: false };
+    return structuredClone(u);
   }
 
   // ---------- sign-in ----------
@@ -360,6 +370,7 @@ const rowToUser = (r) =>
     goalWeek: isoDay(r.goal_week),
     nudge: r.nudge ?? {},
     lastNudgeDay: isoDay(r.last_nudge_day),
+    nudgeSent: r.nudge_sent ?? null,
     location: r.location ?? null,
     createdAt: r.created_at.toISOString(),
   };
@@ -413,9 +424,9 @@ class PostgresDb {
   async updateUser(id, patch) {
     const cols = {
       preferences: 'preferences', plan: 'plan', name: 'name', email: 'email', timeZone: 'time_zone', timeZoneChangedAt: 'time_zone_changed_at',
-      weeklyGoal: 'weekly_goal', nudge: 'nudge', lastNudgeDay: 'last_nudge_day', location: 'location',
+      weeklyGoal: 'weekly_goal', nudge: 'nudge', lastNudgeDay: 'last_nudge_day', nudgeSent: 'nudge_sent', location: 'location',
     };
-    const json = new Set(['nudge', 'location', 'preferences']);
+    const json = new Set(['nudge', 'nudgeSent', 'location', 'preferences']);
     const sets = [];
     const vals = [id];
     for (const [k, col] of Object.entries(cols)) {
@@ -436,6 +447,11 @@ class PostgresDb {
   async listUsersWithNudges() {
     const { rows } = await this.pool.query("SELECT * FROM users WHERE (nudge->>'email')::boolean OR (nudge->>'push')::boolean");
     return rows.map(rowToUser);
+  }
+
+  async disableEmailNudge(id) {
+    const { rows } = await this.pool.query(`UPDATE users SET nudge = nudge || '{"email": false}' WHERE id = $1 RETURNING *`, [id]);
+    return rowToUser(rows[0]) ?? null;
   }
 
   // ---------- sign-in ----------
