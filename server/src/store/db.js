@@ -143,6 +143,9 @@ ALTER TABLE push_subscriptions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE stripe_events ENABLE ROW LEVEL SECURITY;
 `;
 
+/** Splits SQL on semicolons, except inside comments and $$ bodies. */
+const statements = (sql) => sql.replace(/^\s*--.*$/gm, '').match(/(?:\$\$[\s\S]*?\$\$|[^;])+/g).filter((q) => q.trim());
+
 // Daily lists older than this are deleted when a new one is saved.
 const DAILY_KEEP_DAYS = 7;
 // Stripe retries a webhook for up to 3 days.
@@ -428,7 +431,10 @@ class PostgresDb {
     const client = await this.pool.connect();
     try {
       await client.query('SELECT pg_advisory_lock(727001)');
-      await client.query(SCHEMA);
+      // One statement at a time. Sent as one query, Postgres runs them in one
+      // transaction that collects locks on every table, which deadlocks with
+      // requests other replicas are serving.
+      for (const statement of statements(SCHEMA)) await client.query(statement);
     } finally {
       await client.query('SELECT pg_advisory_unlock(727001)').catch(() => {});
       client.release();
