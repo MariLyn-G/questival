@@ -35,14 +35,14 @@ services:
       - key: VAPID_SUBJECT
         sync: false
       # Optional: payments (Stripe). Set all four, or none for demo mode where
-      # paid plans are free. See "Payments" in README.md.
+      # the paid plan is free. See "Payments" in README.md.
       - key: STRIPE_SECRET_KEY
         sync: false
       - key: STRIPE_WEBHOOK_SECRET # whsec_..., from the webhook endpoint
         sync: false
-      - key: STRIPE_PRICE_EXPLORER # price_..., monthly
+      - key: STRIPE_PRICE_MONTHLY # price_...
         sync: false
-      - key: STRIPE_PRICE_LEGEND # price_..., monthly
+      - key: STRIPE_PRICE_YEARLY # price_...
         sync: false
       - key: DATABASE_URL
         sync: false

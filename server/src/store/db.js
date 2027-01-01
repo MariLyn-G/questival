@@ -138,8 +138,11 @@ CREATE INDEX IF NOT EXISTS push_subscriptions_user ON push_subscriptions (user_i
 ALTER TABLE users ADD COLUMN IF NOT EXISTS stripe_customer_id text;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_status text;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_cancels_at timestamptz;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_interval text;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_seq integer NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_applied integer NOT NULL DEFAULT 0;
+-- Legend was merged into Explorer.
+UPDATE users SET plan = 'explorer' WHERE plan = 'legend';
 CREATE UNIQUE INDEX IF NOT EXISTS users_stripe_customer ON users (stripe_customer_id);
 -- Webhook events already handled. Stripe can deliver one more than once.
 CREATE TABLE IF NOT EXISTS stripe_events (
@@ -180,7 +183,7 @@ export class EmailTakenError extends Error {}
 const USER_DEFAULTS = {
   plan: 'free', xp: 0, streak: 0, lastCompletedDay: null, streakFreezeDay: null, timeZoneChangedAt: null,
   streakFreezes: 0, weeklyGoal: 3, goalWeek: null, nudge: {}, lastNudgeDay: null, nudgeSent: null, location: null,
-  stripeCustomerId: null, billingStatus: null, billingCancelsAt: null,
+  stripeCustomerId: null, billingStatus: null, billingInterval: null, billingCancelsAt: null,
 };
 
 class MemoryDb {
@@ -287,11 +290,11 @@ class MemoryDb {
     return s.next;
   }
   /** Write what look-up `seq` found, unless a later one was written already (returns null). */
-  async applyBilling(userId, seq, { plan, billingStatus, billingCancelsAt }) {
+  async applyBilling(userId, seq, { plan, billingStatus, billingInterval, billingCancelsAt }) {
     const s = this.billingSeq.get(userId);
     if (!s || s.applied >= seq) return null;
     s.applied = seq;
-    return this.updateUser(userId, { plan, billingStatus, billingCancelsAt });
+    return this.updateUser(userId, { plan, billingStatus, billingInterval, billingCancelsAt });
   }
   async hasStripeEvent(id) {
     return this.stripeEvents.has(id);
@@ -499,6 +502,7 @@ const rowToUser = (r) =>
     location: r.location ?? null,
     stripeCustomerId: r.stripe_customer_id,
     billingStatus: r.billing_status,
+    billingInterval: r.billing_interval,
     billingCancelsAt: r.billing_cancels_at ? r.billing_cancels_at.toISOString() : null,
     createdAt: r.created_at.toISOString(),
   };
@@ -622,11 +626,11 @@ class PostgresDb {
     const { rows } = await this.pool.query('UPDATE users SET billing_seq = billing_seq + 1 WHERE id = $1 RETURNING billing_seq', [userId]);
     return rows[0]?.billing_seq ?? null;
   }
-  async applyBilling(userId, seq, { plan, billingStatus, billingCancelsAt }) {
+  async applyBilling(userId, seq, { plan, billingStatus, billingInterval, billingCancelsAt }) {
     const { rows } = await this.pool.query(
-      `UPDATE users SET plan = $3, billing_status = $4, billing_cancels_at = $5, billing_applied = $2
+      `UPDATE users SET plan = $3, billing_status = $4, billing_cancels_at = $5, billing_interval = $6, billing_applied = $2
        WHERE id = $1 AND billing_applied < $2 RETURNING *`,
-      [userId, seq, plan, billingStatus, billingCancelsAt],
+      [userId, seq, plan, billingStatus, billingCancelsAt, billingInterval],
     );
     return rowToUser(rows[0]) ?? null;
   }

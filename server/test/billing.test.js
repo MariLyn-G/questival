@@ -14,7 +14,7 @@ import worker from '../../cloudflare/worker.js';
 import { sessionInject } from './sessions.js';
 
 const WHSEC = 'whsec_test_secret';
-const ENV = { STRIPE_SECRET_KEY: 'sk_test_fake', STRIPE_WEBHOOK_SECRET: WHSEC, STRIPE_PRICE_EXPLORER: 'price_exp,price_exp_old', STRIPE_PRICE_LEGEND: 'price_leg' };
+const ENV = { STRIPE_SECRET_KEY: 'sk_test_fake', STRIPE_WEBHOOK_SECRET: WHSEC, STRIPE_PRICE_MONTHLY: 'price_month,price_month_old', STRIPE_PRICE_YEARLY: 'price_year' };
 const { webhooks } = new Stripe('sk_test_fake');
 const quiet = { warn() {}, error() {} };
 const PREFS = { interests: ['food'], budget: 2, minutes: 1440 };
@@ -97,13 +97,13 @@ async function setup(t, { env = ENV, edgeSecret = null } = {}) {
     return { status: res.statusCode, body: res.json() };
   };
   // Sign up and go to checkout; returns the user and their Stripe customer id.
-  const shopper = async (plan = 'explorer') => {
+  const shopper = async (interval = 'month') => {
     const user = await signUp();
-    const { status, body } = await call('POST', `/api/users/${user.id}/billing/checkout`, { plan });
+    const { status, body } = await call('POST', `/api/users/${user.id}/billing/checkout`, { interval });
     assert.equal(status, 200);
     return { id: user.id, url: body.url, customer: (await db.getUser(user.id)).stripeCustomerId };
   };
-  const subscriber = async (price = 'price_exp') => {
+  const subscriber = async (price = 'price_month') => {
     const u = await shopper();
     const s = sub(u.customer, price);
     stripe.subs.push(s);
@@ -119,18 +119,19 @@ test('configuration: off without keys, refused when incomplete', () => {
   assert.equal(createBilling({}), null);
   assert.equal(createBilling({ STRIPE_SECRET_KEY: '' }), null);
   assert.throws(() => createBilling({ STRIPE_SECRET_KEY: 'sk_test_x' }), /Missing: STRIPE_WEBHOOK_SECRET/);
-  assert.throws(() => createBilling({ ...ENV, STRIPE_PRICE_LEGEND: 'price_exp' }), /listed twice/);
-  assert.throws(() => createBilling({ ...ENV, STRIPE_PRICE_LEGEND: 'prod_123' }), /price ids/);
+  assert.throws(() => createBilling({ ...ENV, STRIPE_PRICE_YEARLY: 'price_month' }), /listed twice/);
+  assert.throws(() => createBilling({ ...ENV, STRIPE_PRICE_YEARLY: 'prod_123' }), /price ids/);
 });
 
 test('demo mode: plans stay free to change and there is no billing', async (t) => {
   const { call, signUp } = await setup(t, { env: {} });
   assert.equal((await call('GET', '/api/meta')).body.payments, false);
   const user = await signUp({ plan: 'legend' });
-  assert.equal(user.plan, 'legend');
+  assert.equal(user.plan, 'explorer', 'Legend is part of Explorer now');
   assert.ok(!('billing' in user));
+  assert.equal((await call('PUT', `/api/users/${user.id}/plan`, { plan: 'free' })).body.plan, 'free');
   assert.equal((await call('PUT', `/api/users/${user.id}/plan`, { plan: 'explorer' })).body.plan, 'explorer');
-  assert.equal((await call('POST', `/api/users/${user.id}/billing/checkout`, { plan: 'legend' })).status, 404);
+  assert.equal((await call('POST', `/api/users/${user.id}/billing/checkout`, { interval: 'year' })).status, 404);
   assert.equal((await call('POST', `/api/users/${user.id}/billing/portal`)).status, 404);
   assert.equal((await call('POST', '/api/billing/webhook', {})).status, 404);
 });
@@ -148,50 +149,50 @@ test('with payments on, neither sign-up nor changePlan gives a paid plan', async
 
 test('checkout opens a subscription session but does not change the plan', async (t) => {
   const { stripe, shopper, profile, call, signUp } = await setup(t);
-  const { id, url, customer } = await shopper('legend');
+  const { id, url, customer } = await shopper('year');
   const session = stripe.sessions.at(-1);
   assert.equal(url, session.url);
   assert.equal(session.mode, 'subscription');
   assert.equal(session.customer, customer);
-  assert.deepEqual(session.line_items, [{ price: 'price_leg', quantity: 1 }]);
+  assert.deepEqual(session.line_items, [{ price: 'price_year', quantity: 1 }]);
   assert.equal(session.success_url, 'https://quests.example/?billing=success');
   assert.equal((await profile(id)).plan, 'free');
 
   // A second try reuses the customer and closes the first checkout.
-  await call('POST', `/api/users/${id}/billing/checkout`, { plan: 'explorer' });
+  await call('POST', `/api/users/${id}/billing/checkout`, { interval: 'month' });
   assert.equal(session.status, 'expired');
   assert.equal(stripe.sessions.at(-1).customer, customer);
   assert.equal(stripe.customers.size, 1);
 
-  assert.equal((await call('POST', `/api/users/${id}/billing/checkout`, { plan: 'free' })).status, 400);
+  assert.equal((await call('POST', `/api/users/${id}/billing/checkout`, { interval: 'week' })).status, 400);
   const noEmail = await signUp({ email: undefined });
-  assert.equal((await call('POST', `/api/users/${noEmail.id}/billing/checkout`, { plan: 'legend' })).status, 400);
+  assert.equal((await call('POST', `/api/users/${noEmail.id}/billing/checkout`, { interval: 'year' })).status, 400);
 });
 
 test('checkout and portal need the session of that user', async (t) => {
   const { app, signUp } = await setup(t);
   const { id } = await signUp();
-  for (const [method, path, payload] of [['POST', 'checkout', { plan: 'legend' }], ['POST', 'portal', {}]]) {
+  for (const [method, path, payload] of [['POST', 'checkout', { interval: 'year' }], ['POST', 'portal', {}]]) {
     assert.equal((await app.inject({ method, url: `/api/users/${id}/billing/${path}`, payload })).statusCode, 401);
   }
 });
 
-test('a paid checkout gives the plan and today\'s extra quests', async (t) => {
+test('a paid yearly checkout gives the plan and today\'s extra quests', async (t) => {
   const { call, stripe, send, shopper } = await setup(t);
-  const { id, customer } = await shopper('legend');
+  const { id, customer } = await shopper('year');
   assert.equal((await call('GET', `/api/users/${id}/quests/today`)).body.quests.length, 1);
-  stripe.subs.push(sub(customer, 'price_leg'));
+  stripe.subs.push(sub(customer, 'price_year'));
   assert.deepEqual((await send('checkout.session.completed', customer)).body, { received: true });
   const user = (await call('GET', `/api/users/${id}/billing`)).body;
-  assert.equal(user.plan, 'legend');
-  assert.deepEqual(user.billing, { status: 'active', cancelsAt: null });
-  assert.equal((await call('GET', `/api/users/${id}/quests/today`)).body.quests.length, 5);
+  assert.equal(user.plan, 'explorer');
+  assert.deepEqual(user.billing, { status: 'active', interval: 'year', cancelsAt: null });
+  assert.equal((await call('GET', `/api/users/${id}/quests/today`)).body.quests.length, 3);
 });
 
 test('the webhook refuses anything Stripe did not sign', async (t) => {
   const { app, stripe, shopper, send, profile } = await setup(t);
   const { id, customer } = await shopper();
-  stripe.subs.push(sub(customer, 'price_exp'));
+  stripe.subs.push(sub(customer, 'price_month'));
   const type = 'customer.subscription.created';
   assert.equal((await send(type, customer, { secret: 'whsec_other' })).status, 400, 'wrong secret');
   assert.equal((await send(type, customer, { tamper: (b) => JSON.stringify(JSON.parse(b)) })).status, 400, 'same JSON, other bytes');
@@ -207,7 +208,7 @@ test('the webhook refuses anything Stripe did not sign', async (t) => {
 test('an event is handled once; a failed one can be retried', async (t) => {
   const { stripe, shopper, send, profile } = await setup(t);
   const { id, customer } = await shopper();
-  stripe.subs.push(sub(customer, 'price_exp'));
+  stripe.subs.push(sub(customer, 'price_month'));
   const event = { id: `evt_${randomUUID()}` };
   stripe.down = true;
   const failed = await send('invoice.paid', customer, event);
@@ -266,7 +267,7 @@ test('cancelling keeps the plan until the period ends, then returns to free', as
   assert.equal(user.billing, null);
   assert.equal((await call('GET', `/api/users/${u.id}/quests/today`)).body.quests.length, 1);
   // Buying again starts a new subscription.
-  assert.match((await call('POST', `/api/users/${u.id}/billing/checkout`, { plan: 'legend' })).body.url, /checkout/);
+  assert.match((await call('POST', `/api/users/${u.id}/billing/checkout`, { interval: 'year' })).body.url, /checkout/);
 });
 
 test('a failed payment returns the user to free until it is paid', async (t) => {
@@ -281,30 +282,31 @@ test('a failed payment returns the user to free until it is paid', async (t) => 
   }
   // Picking a plan now opens the portal to fix the card, not a second subscription.
   const before = stripe.sessions.length;
-  assert.match((await call('POST', `/api/users/${u.id}/billing/checkout`, { plan: 'explorer' })).body.url, /portal/);
+  assert.match((await call('POST', `/api/users/${u.id}/billing/checkout`, { interval: 'month' })).body.url, /portal/);
   assert.equal(stripe.sessions.length, before);
   u.sub.status = 'active';
   await send('invoice.paid', u.customer);
   assert.equal((await profile(u.id)).plan, 'explorer');
 });
 
-test('a subscriber switches plan in the portal', async (t) => {
+test('a subscriber switches from monthly to yearly in the portal', async (t) => {
   const { call, stripe, subscriber, send, profile } = await setup(t);
   const u = await subscriber();
-  await call('POST', `/api/users/${u.id}/billing/checkout`, { plan: 'legend' });
-  assert.deepEqual(stripe.portals.at(-1).flow_data.subscription_update_confirm, { subscription: u.sub.id, items: [{ id: 'si_1', price: 'price_leg', quantity: 1 }] });
-  assert.equal((await profile(u.id)).plan, 'explorer', 'not before Stripe says so');
-  u.sub.items.data[0].price.id = 'price_leg';
+  await call('POST', `/api/users/${u.id}/billing/checkout`, { interval: 'year' });
+  assert.deepEqual(stripe.portals.at(-1).flow_data.subscription_update_confirm, { subscription: u.sub.id, items: [{ id: 'si_1', price: 'price_year', quantity: 1 }] });
+  assert.equal((await profile(u.id)).billing.interval, 'month', 'not before Stripe says so');
+  u.sub.items.data[0].price.id = 'price_year';
   await send('customer.subscription.updated', u.customer);
-  assert.equal((await profile(u.id)).plan, 'legend');
+  const after = await profile(u.id);
+  assert.deepEqual([after.plan, after.billing.interval], ['explorer', 'year']);
   // Portal settings that don't allow it: the plain portal still opens.
   stripe.refuseFlows = true;
-  assert.equal((await call('POST', `/api/users/${u.id}/billing/checkout`, { plan: 'explorer' })).status, 200);
+  assert.equal((await call('POST', `/api/users/${u.id}/billing/checkout`, { interval: 'month' })).status, 200);
 });
 
 test('old prices keep their plan; an unknown price fails loudly and changes nothing', async (t) => {
   const { subscriber, send, profile } = await setup(t);
-  const u = await subscriber('price_exp_old');
+  const u = await subscriber('price_month_old');
   assert.equal((await profile(u.id)).plan, 'explorer');
   u.sub.items.data[0].price.id = 'price_mystery';
   assert.equal((await send('customer.subscription.updated', u.customer)).status, 500);
@@ -315,7 +317,7 @@ test('events for other customers and other types are acknowledged', async (t) =>
   const { stripe, shopper, send, profile } = await setup(t);
   assert.equal((await send('invoice.paid', 'cus_stranger')).status, 200);
   const { id, customer } = await shopper();
-  stripe.subs.push(sub(customer, 'price_exp'));
+  stripe.subs.push(sub(customer, 'price_month'));
   assert.equal((await send('customer.updated', customer)).status, 200);
   assert.equal((await profile(id)).plan, 'free');
 });
@@ -324,7 +326,7 @@ test('a Stripe outage gives a plain message, not Stripe\'s', async (t) => {
   const { call, signUp, stripe } = await setup(t);
   const { id } = await signUp();
   stripe.down = true;
-  const r = await call('POST', `/api/users/${id}/billing/checkout`, { plan: 'legend' });
+  const r = await call('POST', `/api/users/${id}/billing/checkout`, { interval: 'year' });
   assert.equal(r.status, 502);
   assert.match(r.body.error, /payment service/);
 });
@@ -333,8 +335,18 @@ test('a customer missing in Stripe is created again', async (t) => {
   const { call, stripe, shopper, db } = await setup(t);
   const { id, customer } = await shopper();
   stripe.customers.clear();
-  assert.equal((await call('POST', `/api/users/${id}/billing/checkout`, { plan: 'legend' })).status, 200);
+  assert.equal((await call('POST', `/api/users/${id}/billing/checkout`, { interval: 'year' })).status, 200);
   assert.notEqual((await db.getUser(id)).stripeCustomerId, customer);
+});
+
+test('users on the old Legend plan have Explorer, and are moved to it at the next start', async (t) => {
+  const { signUp, call } = await setup(t, { env: {} });
+  const { id } = await signUp();
+  await db.updateUser(id, { plan: 'legend' });
+  await call('GET', `/api/users/${id}/billing`); // refreshes the cached user
+  assert.equal((await call('GET', `/api/users/${id}/quests/today`)).body.quests.length, 3);
+  await db.init();
+  if (process.env.DATABASE_URL) assert.equal((await db.getUser(id)).plan, 'explorer');
 });
 
 test('deleting an account ends its subscription and open checkouts first', async (t) => {
@@ -362,7 +374,7 @@ test('without keys, an account with a subscription is not deleted', async (t) =>
   const { call, signUp, db } = await setup(t, { env: {} });
   const { id } = await signUp();
   await db.updateUser(id, { stripeCustomerId: `cus_${randomUUID().slice(0, 8)}` });
-  await db.applyBilling(id, await db.nextBillingSeq(id), { plan: 'legend', billingStatus: 'active', billingCancelsAt: null });
+  await db.applyBilling(id, await db.nextBillingSeq(id), { plan: 'explorer', billingStatus: 'active', billingInterval: 'year', billingCancelsAt: null });
   assert.equal((await call('DELETE', `/api/users/${id}`)).status, 503);
   assert.ok(await db.getUser(id));
 });
@@ -394,7 +406,7 @@ test('the Cloudflare Worker passes the webhook body and signature through unchan
   const user = await db.createUser({ name: 'Edge', preferences: normalisePreferences(PREFS) });
   const customer = `cus_${randomUUID().slice(0, 8)}`;
   await db.updateUser(user.id, { stripeCustomerId: customer });
-  stripe.subs.push(sub(customer, 'price_exp'));
+  stripe.subs.push(sub(customer, 'price_month'));
   // Spacing, escapes and non-ASCII text that a re-serialised body would lose.
   const payload = `{\n  "id": "evt_${randomUUID()}", "type":"invoice.paid",\n  "data": {"object": {"customer": "${customer}", "note": "caf\\u00e9 é 🧭", "n": 1.0}}\n}\n`;
   const res = await worker.fetch(new Request('https://quests.example/api/billing/webhook', {

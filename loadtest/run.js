@@ -40,13 +40,13 @@ const randomPrefs = () => ({
 
 console.log(`Seeding ${args.users} subscribers at ${base} ...`);
 const ids = [];
-const plans = ['free', 'explorer', 'legend'];
+const plans = ['free', 'explorer'];
 for (let i = 0; i < Number(args.users); i += 50) {
   const batch = await Promise.all(Array.from({ length: Math.min(50, Number(args.users) - i) }, (_, j) =>
     fetch(`${base}/api/subscriptions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: `Load ${i + j}`, plan: plans[(i + j) % 3], preferences: randomPrefs() }),
+      body: JSON.stringify({ name: `Load ${i + j}`, plan: plans[(i + j) % plans.length], preferences: randomPrefs() }),
     }).then((r) => (r.ok ? r.json() : Promise.reject(new Error(`seed failed: ${r.status}`))))));
   ids.push(...batch.map((u) => u.id));
 }

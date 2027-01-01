@@ -262,6 +262,7 @@ button { font: inherit; color: inherit; }
 .price-card.featured { background: var(--violet); color: var(--white); border-radius: 36px; box-shadow: 12px 14px 0 var(--ink); padding: 44px 36px; transform: translateY(-12px) rotate(-1deg); }
 .price-name { font-family: var(--display); font-weight: 800; font-size: 28px; }
 .price { display: flex; align-items: baseline; gap: 6px; }
+.price-year { margin-top: -14px; font-size: 15px; font-weight: 600; }
 .price strong { font-family: var(--display); font-weight: 800; font-size: 56px; letter-spacing: -.03em; line-height: 1; }
 .price span { font-size: 17px; font-weight: 600; color: var(--muted); }
 .featured .price span { color: var(--white); }

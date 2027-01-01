@@ -6,10 +6,11 @@
 // typo in one can't quietly hand out paid plans.
 
 import Stripe from 'stripe';
-import { PLANS } from './engine/recommend.js';
 
-const REQUIRED = ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_PRICE_EXPLORER', 'STRIPE_PRICE_LEGEND'];
-const PLAN_RANK = Object.keys(PLANS); // cheapest first
+// The plan a subscription gives, and the two ways to pay for it.
+const PAID_PLAN = 'explorer';
+const PRICE_VARS = { month: 'STRIPE_PRICE_MONTHLY', year: 'STRIPE_PRICE_YEARLY' };
+const REQUIRED = ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', ...Object.values(PRICE_VARS)];
 
 // Only these give access to the paid plan. past_due (a renewal failed) doesn't;
 // access returns when a retry or a new card succeeds.
@@ -34,20 +35,20 @@ export function createBilling(env = process.env, { stripe, log = console } = {})
 
   // The first price of each list is sold. Later ones are old prices that
   // existing subscribers may still be on.
-  const planOfPrice = new Map();
-  const priceOfPlan = {};
-  for (const plan of ['explorer', 'legend']) {
-    const ids = env[`STRIPE_PRICE_${plan.toUpperCase()}`].split(',').map((s) => s.trim()).filter(Boolean);
-    priceOfPlan[plan] = ids[0];
-    for (const id of ids) {
-      if (!/^price_\w+$/.test(id)) throw new Error(`STRIPE_PRICE_${plan.toUpperCase()} must hold price ids (price_...)`);
-      if (planOfPrice.has(id)) throw new Error(`Stripe price ${id} is listed twice`);
-      planOfPrice.set(id, plan);
+  const intervalOfPrice = new Map();
+  const priceFor = {};
+  for (const [interval, name] of Object.entries(PRICE_VARS)) {
+    const ids = env[name].split(',').map((s) => s.trim()).filter(Boolean);
+    priceFor[interval] = ids[0];
+    for (const id of ids.length ? ids : ['']) {
+      if (!/^price_\w+$/.test(id)) throw new Error(`${name} must hold price ids (price_...)`);
+      if (intervalOfPrice.has(id)) throw new Error(`Stripe price ${id} is listed twice`);
+      intervalOfPrice.set(id, interval);
     }
   }
   const api = stripe ?? new Stripe(env.STRIPE_SECRET_KEY, { maxNetworkRetries: 2, timeout: 10_000 });
 
-  const planOf = (sub) => sub.items.data.map((i) => planOfPrice.get(i.price.id)).find(Boolean) ?? null;
+  const intervalOf = (sub) => sub.items.data.map((i) => intervalOfPrice.get(i.price.id)).find(Boolean) ?? null;
   /** All subscriptions of a customer; none if the customer was deleted in Stripe. */
   async function subscriptions(customer) {
     try {
@@ -118,26 +119,26 @@ export function createBilling(env = process.env, { stripe, log = console } = {})
     verifyEvent: (rawBody, signature) => api.webhooks.constructEvent(rawBody, signature, env.STRIPE_WEBHOOK_SECRET),
 
     /**
-     * Where to send someone who picked a paid plan: Checkout for a new
+     * Where to send someone who picked monthly or yearly: Checkout for a new
      * subscription, the portal to change an existing one.
      */
-    async buyUrl(customer, { userId, plan, successUrl, cancelUrl, portalUrl }) {
+    async buyUrl(customer, { userId, interval, successUrl, cancelUrl, portalUrl }) {
       // Before looking for a subscription, so none can start after the check.
       await expireCheckouts(customer);
       const current = (await subscriptions(customer)).find((s) => !ENDED.has(s.status));
       if (current) {
         const item = current.items.data[0];
-        const change = GRANTS.has(current.status) && planOf(current) !== plan;
+        const change = GRANTS.has(current.status) && intervalOf(current) !== interval;
         return portal(customer, portalUrl, change ? {
           type: 'subscription_update_confirm',
-          subscription_update_confirm: { subscription: current.id, items: [{ id: item.id, price: priceOfPlan[plan], quantity: 1 }] },
+          subscription_update_confirm: { subscription: current.id, items: [{ id: item.id, price: priceFor[interval], quantity: 1 }] },
         } : null);
       }
       const session = await api.checkout.sessions.create({
         mode: 'subscription',
         customer,
         client_reference_id: userId,
-        line_items: [{ price: priceOfPlan[plan], quantity: 1 }],
+        line_items: [{ price: priceFor[interval], quantity: 1 }],
         subscription_data: { metadata: { userId } },
         success_url: successUrl,
         cancel_url: cancelUrl,
@@ -173,15 +174,17 @@ export function createBilling(env = process.env, { stripe, log = console } = {})
     async entitlement(customer) {
       const live = (await subscriptions(customer)).filter((s) => !ENDED.has(s.status));
       const paid = live.filter((s) => GRANTS.has(s.status));
-      const known = paid.filter(planOf).sort((a, b) => PLAN_RANK.indexOf(planOf(b)) - PLAN_RANK.indexOf(planOf(a)));
+      // Should there be two, the one that isn't ending counts.
+      const known = paid.filter(intervalOf).sort((a, b) => Boolean(cancelsAt(a)) - Boolean(cancelsAt(b)));
       // Failing makes Stripe retry and shows up in its dashboard. Guessing
       // would drop a paying customer to the free plan.
-      if (paid.length && !known.length) throw new Error(`Subscription ${paid[0].id} has a price that is in neither STRIPE_PRICE_EXPLORER nor STRIPE_PRICE_LEGEND`);
+      if (paid.length && !known.length) throw new Error(`Subscription ${paid[0].id} has a price that is in neither ${PRICE_VARS.month} nor ${PRICE_VARS.year}`);
       if (paid.length > 1) log.warn?.(`billing: customer ${customer} has ${paid.length} paid subscriptions`);
       const sub = known[0] ?? live[0];
       return {
-        plan: known[0] ? planOf(known[0]) : 'free',
+        plan: known[0] ? PAID_PLAN : 'free',
         billingStatus: sub?.status ?? null,
+        billingInterval: sub ? intervalOf(sub) : null,
         billingCancelsAt: sub ? cancelsAt(sub) : null,
       };
     },

@@ -41,16 +41,16 @@ test('quest ids are unique and text has no unfilled template variables', () => {
   for (const q of QUESTS) assert.doesNotMatch(`${q.title} ${q.description}`, /[{}]/, q.id);
 });
 
-test('the capacity estimate matches what a Legend user actually gets', async () => {
+test('the capacity estimate matches what an Explorer user actually gets', async () => {
   let clock = new Date('2026-12-02T12:00:00Z');
   const app = await buildApp({ logger: false, rateLimitMax: 0, serveStatic: false, now: () => clock, db: createDb(null), cache: createCache(null) });
   try {
     const prefs = { minutes: 15, budget: 0, setting: 'outdoor', social: 'solo' }; // the thinnest profile
     const preview = (await sessionInject(app)({ method: 'POST', url: '/api/recommendations', payload: { preferences: prefs, count: 1 } })).json();
     const estimate = preview.capacity.perDay;
-    assert.ok(estimate < 5, 'thin enough that Legend gets a warning');
+    assert.ok(estimate < 5, 'thin enough that Explorer gets a warning');
 
-    const user = (await sessionInject(app)({ method: 'POST', url: '/api/subscriptions', payload: { name: 'x', plan: 'legend', preferences: prefs } })).json();
+    const user = (await sessionInject(app)({ method: 'POST', url: '/api/subscriptions', payload: { name: 'x', plan: 'explorer', preferences: prefs } })).json();
     let total = 0;
     for (let d = 0; d < 60; d++) {
       const t = (await sessionInject(app)({ method: 'GET', url: `/api/users/${user.id}/quests/today` })).json();

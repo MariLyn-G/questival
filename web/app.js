@@ -33,7 +33,7 @@ const PILL_COLORS = { time: '#B9A8FF', budget: '#FFD23F', bold: '#8BE8FF', energ
 
 const state = {
   meta: null, plans: [], catalog: [], user: null, today: null, history: [],
-  pendingPlan: 'free', editing: false, featuredId: null, filter: 'all', timer: null, groups: [], reasonsOpen: null,
+  pendingOffer: 'free', editing: false, featuredId: null, filter: 'all', timer: null, groups: [], reasonsOpen: null,
   quiz: { interests: new Set(['urban', 'food']), social: 40, minutes: 60, budget: 1, boldness: 2, energy: 2, touched: new Set() },
 };
 
@@ -171,7 +171,26 @@ function planFeatures(p) {
     ...(p.earlySeasonal ? ['Seasonal quests a week early'] : []),
   ];
 }
-const PLAN_CTA = { free: ['Start free', 'btn-white'], explorer: ['Start my streak', 'btn-lime'], legend: ['Go Legend', 'btn-pink'] };
+const PLAN_CTA = { free: ['Start free', 'btn-white'], explorer: ['Go Explorer', 'btn-lime'] };
+
+const money = (n) => `$${Number.isInteger(n) ? n : n.toFixed(2)}`;
+const yearlySaving = (p) => Math.floor((1 - p.priceYearly / (p.priceMonthly * 12)) * 100);
+
+// What people choose from: free, and the paid plan by month or by year. In
+// demo mode nobody pays, so the paid plan is listed once.
+function offers() {
+  return state.plans.flatMap((p) => {
+    if (!p.priceMonthly) return [{ key: p.id, plan: p, interval: null, name: p.name, price: 'Free' }];
+    const month = { key: `${p.id}-month`, plan: p, interval: 'month', name: p.name, price: `${money(p.priceMonthly)}/mo` };
+    if (!state.meta.payments) return [month];
+    return [{ ...month, name: `${p.name}, monthly` }, { key: `${p.id}-year`, plan: p, interval: 'year', name: `${p.name}, yearly`, price: `${money(p.priceYearly)}/yr`, saving: yearlySaving(p) }];
+  });
+}
+
+function offerText(o, cap) {
+  const features = planFeatures(o.plan).slice(0, 2).join(' · ');
+  return el('div', {}, el('strong', { text: o.name }), el('small', { text: o.saving > 0 ? `Save ${o.saving}% · ${features}` : features }), planWarning(o.plan, cap));
+}
 
 function renderPricing() {
   $('#pricing-cards').replaceChildren(...state.plans.map((p) => {
@@ -180,7 +199,8 @@ function renderPricing() {
     return el('div', { class: `price-card${featured ? ' featured' : ''}` },
       featured ? el('span', { class: 'ribbon', text: 'RECOMMENDED' }) : null,
       el('div', { class: 'price-name', text: p.name }),
-      el('div', { class: 'price' }, el('strong', { text: p.priceMonthly ? `$${p.priceMonthly}` : 'Free' }), p.priceMonthly ? el('span', { text: '/ month' }) : null),
+      el('div', { class: 'price' }, el('strong', { text: p.priceMonthly ? money(p.priceMonthly) : 'Free' }), p.priceMonthly ? el('span', { text: '/ month' }) : null),
+      p.priceYearly ? el('div', { class: 'price-year', text: `or ${money(p.priceYearly)} a year, ${yearlySaving(p)}% less` }) : null,
       el('ul', { class: 'price-list' }, ...planFeatures(p).map((f) => el('li', {}, icon('i-check'), f))),
       el('button', { type: 'button', class: `btn ${cls} btn3d`, text: cta, onclick: () => (state.user ? openPlans() : goQuiz({ plan: p.id })) }));
   }));
@@ -191,7 +211,7 @@ function renderPricing() {
 // =====================================================================
 function goQuiz({ plan, interest, editing = false } = {}) {
   state.editing = editing;
-  if (plan) state.pendingPlan = plan;
+  if (plan) state.pendingOffer = offers().find((o) => o.plan.id === plan).key;
   const q = state.quiz;
   if (editing && state.user) loadPrefsIntoQuiz(state.user.preferences);
   if (interest) { q.interests.add(interest); q.touched.add('interests'); }
@@ -299,7 +319,7 @@ async function submitQuiz() {
   try {
     state.capacity = (await api('/recommendations', { method: 'POST', body: { preferences: quizPrefs(), count: 1 } })).capacity;
   } catch { state.capacity = null; }
-  renderPlanPick($('#signup-plans'), state.pendingPlan, (id) => { state.pendingPlan = id; signupCopy(); });
+  renderPlanPick($('#signup-plans'), state.pendingOffer, (key) => { state.pendingOffer = key; signupCopy(); });
   signupCopy();
   $('#signup-error').textContent = '';
   $('#signup').showModal();
@@ -307,7 +327,8 @@ async function submitQuiz() {
 }
 
 // With payments on, a paid plan continues to Stripe after the account is made.
-const paysAtSignup = () => Boolean(state.meta.payments && state.plans.find((p) => p.id === state.pendingPlan)?.priceMonthly);
+const pendingOffer = () => offers().find((o) => o.key === state.pendingOffer) ?? offers()[0];
+const paysAtSignup = () => Boolean(state.meta.payments && pendingOffer().interval);
 function signupCopy() {
   if (state.meta.payments) $('#signup-pay-note').textContent = paysAtSignup() ? 'You pay on Stripe\'s page next. Cancel any time.' : 'The free pass needs no card.';
   $('#signup-submit').textContent = paysAtSignup() ? 'Continue to payment' : 'Reveal my quests';
@@ -323,11 +344,10 @@ function planWarning(p, cap) {
 
 function renderPlanPick(container, selected, onPick) {
   const legend = container.querySelector('legend');
-  container.replaceChildren(...(legend ? [legend] : []), ...state.plans.map((p) => el('button', {
-    type: 'button', class: 'plan-opt', 'aria-pressed': String(p.id === selected),
-    onclick: () => { onPick(p.id); renderPlanPick(container, p.id, onPick); },
-  }, el('div', {}, el('strong', { text: p.name }), el('small', { text: planFeatures(p).slice(0, 2).join(' · ') }), planWarning(p, state.capacity)),
-    el('span', { class: 'po-price', text: p.priceMonthly ? `$${p.priceMonthly}/mo` : 'Free' }))));
+  container.replaceChildren(...(legend ? [legend] : []), ...offers().map((o) => el('button', {
+    type: 'button', class: 'plan-opt', 'aria-pressed': String(o.key === selected),
+    onclick: () => { onPick(o.key); renderPlanPick(container, o.key, onPick); },
+  }, offerText(o, state.capacity), el('span', { class: 'po-price', text: o.price }))));
 }
 
 async function submitSignup(e) {
@@ -337,13 +357,13 @@ async function submitSignup(e) {
   const btn = $('#signup-submit');
   btn.disabled = true;
   try {
-    const body = { name: f.elements.name.value.trim(), plan: state.pendingPlan, preferences: quizPrefs(), timeZone: browserTimeZone(), email: f.elements.email.value.trim() };
+    const body = { name: f.elements.name.value.trim(), plan: pendingOffer().plan.id, preferences: quizPrefs(), timeZone: browserTimeZone(), email: f.elements.email.value.trim() };
     state.user = await api('/subscriptions', { method: 'POST', body });
     setSignedIn(true);
     if (paysAtSignup()) {
       try {
         // A pending group invite stays stored and opens after the payment.
-        await goToBilling('/billing/checkout', { plan: state.pendingPlan });
+        await goToBilling('/billing/checkout', { interval: pendingOffer().interval });
         return;
       } catch (err) { toast(`Your free pass is ready, but checkout didn't open. ${err.message}`); }
     }
@@ -431,12 +451,12 @@ function renderDashboard() {
   $('#plan-desc').textContent = `${planFeatures(plan)[0]} · ${plan.rerollsPerDay ? `${plan.rerollsPerDay} rerolls` : 'no rerolls'}`;
   const billing = billingNote(user.billing);
   if (billing) $('#plan-desc').textContent = billing;
-  const next = { free: 'explorer', explorer: 'legend' }[plan.id];
+  const next = { free: 'explorer' }[plan.id];
   $('#side-promo').hidden = !next;
   if (next) {
     const np = state.plans.find((p) => p.id === next);
     $('#promo-kicker').textContent = `${np.name.toUpperCase()} PASS`;
-    $('#promo-title').textContent = next === 'explorer' ? '3 quests a day and rerolls' : 'Group quests and seasonal packs';
+    $('#promo-title').textContent = `${np.questsPerDay} quests a day, and quests with friends`;
   }
 
   const wx = state.today.context?.weather;
@@ -473,7 +493,7 @@ function renderDrop(plan) {
     const left = state.today.rerollsLeft;
     actions = el('div', { class: 'qc-actions' },
       el('button', { type: 'button', class: 'btn btn-lime btn3d', text: 'Accept quest', onclick: () => { const a = accepted(); a.add(q.id); setAccepted(a); renderDashboard(); } }),
-      el('button', { type: 'button', class: 'btn btn-white btn3d', disabled: left === 0, onclick: reroll, title: left === 0 ? 'Explorer and Legend passes include rerolls' : null },
+      el('button', { type: 'button', class: 'btn btn-white btn3d', disabled: left === 0, onclick: reroll, title: left === 0 ? 'The Explorer pass includes rerolls' : null },
         icon('i-reroll'), 'Reroll', el('span', { class: 'count-tag', text: String(left) })),
       inviteButton(q, plan));
   } else if (status === 'active') {
@@ -1172,21 +1192,26 @@ function openPlans() {
   const note = billingNote(state.user.billing);
   $('#plans-dialog-note').textContent = note;
   $('#plans-dialog-note').hidden = !note;
-  const render = () => box.replaceChildren(...state.plans.map((p) => el('button', {
-    type: 'button', class: `plan-opt${p.id === state.user.plan ? ' current' : ''}`, 'aria-pressed': String(p.id === state.user.plan),
+  const isCurrent = (o) => {
+    const { plan, billing } = state.user;
+    if (o.plan.id !== plan) return false;
+    // With payments on, a pass kept from demo mode matches neither price.
+    return !o.interval || !state.meta.payments || billing?.interval === o.interval;
+  };
+  const render = () => box.replaceChildren(...offers().map((o) => el('button', {
+    type: 'button', class: `plan-opt${isCurrent(o) ? ' current' : ''}`, 'aria-pressed': String(isCurrent(o)),
     onclick: async () => {
-      if (p.id === state.user.plan) return;
+      if (isCurrent(o)) return;
       try {
-        if (state.meta.payments && p.priceMonthly) return await goToBilling('/billing/checkout', { plan: p.id });
+        if (state.meta.payments && o.interval) return await goToBilling('/billing/checkout', { interval: o.interval });
         if (state.user.billing) return await goToBilling('/billing/portal', { cancel: true });
-        state.user = await api(me('/plan'), { method: 'PUT', body: { plan: p.id } });
-        toast(`You're on ${p.name} now`);
+        state.user = await api(me('/plan'), { method: 'PUT', body: { plan: o.plan.id } });
+        toast(`You're on ${o.plan.name} now`);
         render();
         await refreshDashboard();
       } catch (e) { toast(e.message); }
     },
-  }, el('div', {}, el('strong', { text: p.name }), el('small', { text: planFeatures(p).slice(0, 2).join(' · ') }), planWarning(p, state.today?.capacity)),
-    el('span', { class: 'po-price', text: p.id === state.user.plan ? 'Current' : p.priceMonthly ? `$${p.priceMonthly}/mo` : 'Free' }))));
+  }, offerText(o, state.today?.capacity), el('span', { class: 'po-price', text: isCurrent(o) ? 'Current' : o.price }))));
   render();
   $('#plans-dialog').showModal();
 }

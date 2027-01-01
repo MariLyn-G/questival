@@ -8,7 +8,7 @@ import { buttonEmail } from './notify.js';
 import { BILLING_EVENTS } from './billing.js';
 import { EmailTakenError } from './store/db.js';
 import {
-  FEEDBACK_REASONS, PLANS, addDays, buildTaste, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart,
+  FEEDBACK_REASONS, PLANS, addDays, buildTaste, currentPlanId, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart,
   normalisePreferences, recommend, seasonContext, todayKey, weekStart,
 } from './engine/recommend.js';
 
@@ -60,7 +60,7 @@ export function createService({
   // request, so a request that was already running can't put the session back
   // in the cache and revive it. Outlives anything such a request could cache.
   const goneKey = (id) => `gone:${id}`;
-  const planOf = (user) => PLANS[user.plan] ?? PLANS.free;
+  const planOf = (user) => PLANS[currentPlanId(user.plan)] ?? PLANS.free;
   const dayOf = (user) => todayKey(now(), user.timeZone);
   const link = (params) => `${appUrl.replace(/\/$/, '')}/?${new URLSearchParams(params)}`;
 
@@ -69,10 +69,10 @@ export function createService({
   async function present(user) {
     const today = dayOf(user);
     const start = weekStart(today);
-    const { lastNudgeDay, nudgeSent, stripeCustomerId, billingStatus, billingCancelsAt, ...rest } = user;
+    const { lastNudgeDay, nudgeSent, stripeCustomerId, billingStatus, billingInterval, billingCancelsAt, ...rest } = user;
     return {
       ...rest,
-      ...(billing ? { billing: billingStatus ? { status: billingStatus, cancelsAt: billingCancelsAt } : null } : {}),
+      ...(billing ? { billing: billingStatus ? { status: billingStatus, interval: billingInterval, cancelsAt: billingCancelsAt } : null } : {}),
       streak: currentStreak(user, today, planOf(user).streakProtection),
       week: { start, goal: user.weeklyGoal ?? 3, days: await db.completionDays(user.id, start) },
     };
@@ -340,7 +340,8 @@ export function createService({
     },
 
     // ---------- sign-in ----------
-    async subscribe({ name, email, preferences, plan = 'free', timeZone = 'UTC' }) {
+    async subscribe({ name, email, preferences, plan: wanted = 'free', timeZone = 'UTC' }) {
+      const plan = currentPlanId(wanted);
       if (!PLANS[plan]) throw new HttpError(400, 'Unknown plan');
       if (!isValidTimeZone(timeZone)) throw new HttpError(400, 'Unknown time zone');
       const user = await db.createUser({ name, email: normEmail(email), timeZone, preferences: normalisePreferences(preferences) });
@@ -555,7 +556,8 @@ export function createService({
       return present(await writeUser(updated));
     },
 
-    async changePlan(id, plan) {
+    async changePlan(id, wanted) {
+      const plan = currentPlanId(wanted);
       if (!PLANS[plan]) throw new HttpError(400, 'Unknown plan');
       await loadUser(id);
       if (billing) {
@@ -570,10 +572,9 @@ export function createService({
     },
 
     // ---------- payments ----------
-    /** Where to send the user to buy or switch to a paid plan. */
-    async checkout(id, plan) {
+    /** Where to send the user to buy the paid plan, or switch between monthly and yearly. */
+    async checkout(id, interval) {
       needBilling();
-      if (!PLANS[plan]?.priceMonthly) throw new HttpError(400, 'Pick a paid plan');
       const user = await db.getUser(id);
       if (!user) throw new HttpError(404, 'User not found');
       // Without an email there is no way back into the account once the session ends.
@@ -588,7 +589,7 @@ export function createService({
         }
         return {
           url: await billing.buyUrl(customer, {
-            userId: id, plan, successUrl: link({ billing: 'success' }), cancelUrl: link({ billing: 'cancelled' }), portalUrl: link({ billing: 'portal' }),
+            userId: id, interval, successUrl: link({ billing: 'success' }), cancelUrl: link({ billing: 'cancelled' }), portalUrl: link({ billing: 'portal' }),
           }),
         };
       });
@@ -730,7 +731,7 @@ export function createService({
     // ---------- group quests ----------
     async createGroup(id, questId) {
       const user = await loadUser(id);
-      if (!planOf(user).groupQuests) throw new HttpError(403, 'Group quests come with the Legend pass');
+      if (!planOf(user).groupQuests) throw new HttpError(403, 'Group quests come with the Explorer pass');
       const day = dayOf(user);
       const daily = await getDaily(user, day);
       if (!daily.quests.some((q) => q.id === questId)) throw new HttpError(400, 'That quest is not on today\'s list');

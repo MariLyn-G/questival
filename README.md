@@ -3,9 +3,9 @@
 A subscription that sends you **side quests**: small real-life adventures picked to fit your interests, personality, energy, budget and free time.
 
 - Take the quiz to get a free preview of quests picked for you, no account needed.
-- Subscribe (Wanderer / Explorer / Legend) to get 1, 3 or 5 personalised quests every day.
+- Two plans: Wanderer (free, 1 personalised quest a day) and Explorer ($4.99 a month or $35 a year, 3 a day, group quests).
 - Complete quests to earn XP, build streaks and level up. Paid plans can reroll quests they don't like.
-- Sign in with a one-time email link. Rate quests 👍/👎, set a weekly goal to bank streak freezes, get a daily reminder by email or push, invite friends to group quests (Legend), and share a quest card.
+- Sign in with a one-time email link. Rate quests 👍/👎, set a weekly goal to bank streak freezes, get a daily reminder by email or push, invite friends to group quests (Explorer), and share a quest card.
 
 ## Architecture
 
@@ -139,7 +139,7 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | POST | `/api/auth/email` | Confirm the new email with the link's token `{ token }` |
 | PUT | `/api/users/:id/settings` | `{ weeklyGoal?, nudge?: { email, push, hour }, location?: { lat, lon } \| null }` |
 | PUT | `/api/users/:id/quests/:questId/feedback` | `{ vote: 1 \| -1 \| 0, reasons? }` |
-| POST | `/api/users/:id/quests/:questId/group` | Start a group quest (Legend), returns the invite link |
+| POST | `/api/users/:id/quests/:questId/group` | Start a group quest (Explorer), returns the invite link |
 | GET | `/api/users/:id/groups` | Group quests you're in |
 | GET | `/api/groups/:code` | Invite preview; members see who's in |
 | POST | `/api/groups/:code/join`, `/api/groups/:code/complete` | Join, complete (`{ note? }`) |
@@ -149,7 +149,7 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | POST | `/api/cron/nudge` | Send due reminders. Needs `x-cron-secret` |
 | PUT | `/api/users/:id/preferences` | Update preferences (re-picks today's quests) |
 | PUT | `/api/users/:id/plan` | Change plan. With payments on, only back to free, and only without a subscription |
-| POST | `/api/users/:id/billing/checkout` | `{ plan }` → `{ url }` of the Stripe page to buy or switch to that plan |
+| POST | `/api/users/:id/billing/checkout` | `{ interval: "month" \| "year" }` → `{ url }` of the Stripe page to buy Explorer, or to switch between monthly and yearly |
 | POST | `/api/users/:id/billing/portal` | `{ cancel? }` → `{ url }` of the Stripe customer portal |
 | GET | `/api/users/:id/billing` | Profile read straight from the database, polled after a payment |
 | POST | `/api/billing/webhook` | Stripe events. Needs a valid `Stripe-Signature` |
@@ -176,12 +176,12 @@ Every `/api/users/:id/...` route needs the session of that user: 401 without one
 4. **Diversity**: at most one quest per category until the list is full.
 5. **Templates**: 24 of the 99 base quests are templates with a variable, for example "Cook a dish from {country}" with 15 countries. With 8 seasonal quests they make 275 (`server/src/data/quests.js`). Variants count as different quests, but a list holds at most one variant of a template, the same template doesn't come back within 3 days, and a reroll skips the siblings of what it replaces.
 6. **Feedback**: a 👎 quest never comes back. Its reasons steer the rest: "Too pricey" lowers quests at that budget or above, "Takes too long" and "Too far out of my comfort zone" do the same for time and boldness, "Not my vibe" lowers the category. 👍 raises the template and category.
-7. **Weather and season**: with a rough location (rounded to 0.1°, about 10 km), today's forecast from [Open-Meteo](https://open-meteo.com) (free, no key) pushes outdoor quests down on wet or cold days and up on nice ones. Seasons are meteorological and flip south of the equator. Eight seasonal quests only appear in their season; Legend sees them a week early.
+7. **Weather and season**: with a rough location (rounded to 0.1°, about 10 km), today's forecast from [Open-Meteo](https://open-meteo.com) (free, no key) pushes outdoor quests down on wet or cold days and up on nice ones. Seasons are meteorological and flip south of the equator. Eight seasonal quests only appear in their season; Explorer sees them a week early.
 8. **Repeats**: quests the user has never done come first. Once those run out, quests done 60+ days ago come back, then 21+, then 7+. A quest never repeats within 7 days.
 
 ## Capacity and plan warnings
 
-`dailyCapacity(prefs)` in the engine estimates how many quests a day a profile can sustain once new quests run out: a single quest can come back every 7 days, a template every 3. In a 60-day simulation it was within 0.1 a day of what a Legend user actually got. The sign-up and plan dialogs warn when a plan promises more quests a day than this. `test/catalogue.test.js` fails if any combination of quiz answers can't sustain 1 a day, or if a 15-minute profile fits fewer than 20 base quests.
+`dailyCapacity(prefs)` in the engine estimates how many quests a day a profile can sustain once new quests run out: a single quest can come back every 7 days, a template every 3. In a 60-day simulation it was within 0.1 a day of what a user with 5 quests a day actually got. The sign-up and plan dialogs warn when a plan promises more quests a day than this. `test/catalogue.test.js` fails if any combination of quiz answers can't sustain 1 a day, or if a 15-minute profile fits fewer than 20 base quests.
 
 ## Photos
 
@@ -200,7 +200,7 @@ A photo can be added when a quest is completed, or later the same day. `server/s
 
 - A user's day is their local calendar date (`users.time_zone`), so quests drop and streaks roll over at their midnight. The time zone can change once every 7 days, otherwise switching between UTC+14 and UTC-12 would give two days of quests at once.
 - The plan's daily quest limit is enforced when a quest is completed, in the same transaction that locks the user row.
-- Explorer and Legend have streak protection: one missed day per 7 days doesn't break the streak. The API returns the current streak, which is 0 once a day is missed without cover.
+- Explorer has streak protection: one missed day per 7 days doesn't break the streak. The API returns the current streak, which is 0 once a day is missed without cover.
 - Everyone sets a weekly goal (1–7 days, default 3; weeks run Monday to Sunday). Reaching it banks a streak freeze, once a week, up to 2. A freeze covers one missed day, after the plan's weekly cover.
 
 ## Sign-in
@@ -231,36 +231,37 @@ Each opted-in user gets one reminder a day, by email, push or both, within 4 hou
 
 ## Payments
 
-Paid plans are Stripe subscriptions ([`server/src/billing.js`](server/src/billing.js)). Without the `STRIPE_*` variables the app is in demo mode: every plan is free. With only some of them set, the server refuses to start.
+Paid plans are Stripe subscriptions ([`server/src/billing.js`](server/src/billing.js)). Without the `STRIPE_*` variables the app is in demo mode: Explorer is free. With only some of them set, the server refuses to start.
 
 | Variable | Value |
 | --- | --- |
 | `STRIPE_SECRET_KEY` | `sk_test_...` in a sandbox, `sk_live_...` for real payments |
 | `STRIPE_WEBHOOK_SECRET` | `whsec_...` of the webhook endpoint |
-| `STRIPE_PRICE_EXPLORER`, `STRIPE_PRICE_LEGEND` | `price_...` ids |
+| `STRIPE_PRICE_MONTHLY`, `STRIPE_PRICE_YEARLY` | `price_...` ids |
 
 `APP_URL` must be the site's real address: Stripe sends people back to it.
 
 Set up (start in a Stripe sandbox, then repeat for live):
 
 1. Check that Stripe [opens accounts in your country](https://stripe.com/global).
-2. Create two products, Explorer and Legend, each with a monthly price. The amounts shown on the site come from `PLANS` in `server/src/engine/recommend.js` ($4.99 and $9.99), so keep the two equal.
+2. Create one product, Explorer, with two recurring prices: $4.99 monthly and $35 yearly. The amounts shown on the site come from `PLANS` in `server/src/engine/recommend.js`, so keep the two equal.
 3. Add a webhook endpoint at `https://<your site>/api/billing/webhook` (the site, not the Render address, which refuses requests that skip the Worker). Events: `checkout.session.completed`, `customer.subscription.created`, `.updated`, `.deleted`, `.paused`, `.resumed`, `invoice.paid`, `invoice.payment_failed`.
-4. In the customer portal settings, turn on cancelling and switching plans, and add both products to the switch list. Save once even if you change nothing: the portal doesn't open before that.
+4. In the customer portal settings, turn on cancelling and switching plans, and add both prices to the switch list. Save once even if you change nothing: the portal doesn't open before that.
 5. Set the four variables and deploy. Test with card `4242 4242 4242 4242`. Locally, `stripe listen --forward-to localhost:3000/api/billing/webhook` prints a webhook secret to use.
 
 How it behaves:
 
 - Only the webhook gives a paid plan. Each event makes the API ask Stripe for the customer's current subscriptions, so late, repeated or out-of-order events can't set a wrong plan. Handled event ids are kept for 30 days.
-- Cancelling in the portal keeps the plan until Stripe ends the subscription (by default, the end of the paid month), then the user is on free.
+- Cancelling in the portal keeps the plan until Stripe ends the subscription (by default, the end of the paid month or year), then the user is on free.
 - A failed renewal puts the user on free at once. The plan comes back when Stripe's retry or a new card succeeds.
-- To change a price, put the new id first and keep the old one: `STRIPE_PRICE_LEGEND=price_new,price_old`. People on the old price keep their plan. An active subscription with an unlisted price makes the webhook fail (visible in Stripe) instead of dropping the user to free.
-- Users who picked a paid plan in demo mode keep it, free, after payments are turned on. To end that: `UPDATE users SET plan = 'free' WHERE plan <> 'free' AND billing_status IS NULL;`
+- To change a price: create the new price in Stripe, put its id first and keep the old one (`STRIPE_PRICE_YEARLY=price_new,price_old`), then update the amount in `PLANS`. People on the old price keep their plan. An active subscription with an unlisted price makes the webhook fail (visible in Stripe) instead of dropping the user to free.
+- There used to be a second paid plan, Legend. The startup migration moves its users to Explorer, and the API reads `legend` as `explorer`.
+- Users who picked the paid plan in demo mode keep it, free, after payments are turned on. To end that: `UPDATE users SET plan = 'free' WHERE plan <> 'free' AND billing_status IS NULL;`
 - A sleeping Render instance can miss the first delivery of an event. Stripe retries for up to 3 days (three times over a few hours in a sandbox).
 
 ## Group quests and share cards
 
-A Legend user can turn any non-solo quest on today's list into a group quest and share its invite link. Anyone with the link can join, free plans included, for two days after the quest's day, up to 8 people. Members see who else is in and who has finished, and get +10 XP for completing it while the group has at least two people. A friend's group completion doesn't use their own daily quest.
+An Explorer user can turn any non-solo quest on today's list into a group quest and share its invite link. Anyone with the link can join, free plans included, for two days after the quest's day, up to 8 people. Members see who else is in and who has finished, and get +10 XP for completing it while the group has at least two people. A friend's group completion doesn't use their own daily quest.
 
 The share card is drawn on a canvas in the browser (quest, photo, XP, streak, level) and shared with the Web Share API or downloaded. Nothing is uploaded or made public.
 

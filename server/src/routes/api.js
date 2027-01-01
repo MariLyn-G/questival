@@ -29,6 +29,7 @@ const userIdParams = {
   properties: { id: { type: 'string', format: 'uuid' } },
 };
 
+// 'legend' means explorer now; pages loaded before the change still send it.
 const planId = { type: 'string', enum: ['free', 'explorer', 'legend'] };
 const questParams = {
   type: 'object',
@@ -232,9 +233,9 @@ export default async function api(app, { service, secureCookies = false, cronSec
 
   app.post('/users/:id/billing/checkout', {
     preHandler: self,
-    schema: { params: userIdParams, body: { type: 'object', required: ['plan'], additionalProperties: false, properties: { plan: planId } } },
+    schema: { params: userIdParams, body: { type: 'object', required: ['interval'], additionalProperties: false, properties: { interval: { type: 'string', enum: ['month', 'year'] } } } },
     config: billingLimit,
-  }, async (req) => service.checkout(req.params.id, req.body.plan));
+  }, async (req) => service.checkout(req.params.id, req.body.interval));
 
   app.post('/users/:id/billing/portal', {
     preHandler: self,
