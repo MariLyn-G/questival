@@ -1,0 +1,159 @@
+// Stripe subscriptions: Checkout to buy, the customer portal to change or
+// cancel, and a webhook that reports what happened.
+//
+// Without any STRIPE_* variables this is off and plans stay free to change
+// (demo mode). With only some of them set the server refuses to start, so a
+// typo in one can't quietly hand out paid plans.
+
+import Stripe from 'stripe';
+import { PLANS } from './engine/recommend.js';
+
+const REQUIRED = ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_PRICE_EXPLORER', 'STRIPE_PRICE_LEGEND'];
+const PLAN_RANK = Object.keys(PLANS); // cheapest first
+
+// Only these give access to the paid plan. past_due (a renewal failed) doesn't;
+// access returns when a retry or a new card succeeds.
+const GRANTS = new Set(['active', 'trialing']);
+// Over for good: buying again starts a new subscription. Anything else still
+// exists in Stripe and must be managed there, or the user would pay twice.
+const ENDED = new Set(['canceled', 'incomplete_expired']);
+
+// Events that can change what a customer is entitled to.
+export const BILLING_EVENTS = new Set([
+  'checkout.session.completed',
+  'customer.subscription.created', 'customer.subscription.updated', 'customer.subscription.deleted',
+  'customer.subscription.paused', 'customer.subscription.resumed',
+  'invoice.paid', 'invoice.payment_failed',
+]);
+
+/** `stripe` can be injected by tests. Returns null when payments are not configured. */
+export function createBilling(env = process.env, { stripe, log = console } = {}) {
+  const missing = REQUIRED.filter((k) => !env[k]);
+  if (missing.length === REQUIRED.length) return null;
+  if (missing.length) throw new Error(`Payments are only partly configured. Missing: ${missing.join(', ')}`);
+
+  // The first price of each list is sold. Later ones are old prices that
+  // existing subscribers may still be on.
+  const planOfPrice = new Map();
+  const priceOfPlan = {};
+  for (const plan of ['explorer', 'legend']) {
+    const ids = env[`STRIPE_PRICE_${plan.toUpperCase()}`].split(',').map((s) => s.trim()).filter(Boolean);
+    priceOfPlan[plan] = ids[0];
+    for (const id of ids) {
+      if (!/^price_\w+$/.test(id)) throw new Error(`STRIPE_PRICE_${plan.toUpperCase()} must hold price ids (price_...)`);
+      if (planOfPrice.has(id)) throw new Error(`Stripe price ${id} is listed twice`);
+      planOfPrice.set(id, plan);
+    }
+  }
+  const api = stripe ?? new Stripe(env.STRIPE_SECRET_KEY, { maxNetworkRetries: 2, timeout: 10_000 });
+
+  const planOf = (sub) => sub.items.data.map((i) => planOfPrice.get(i.price.id)).find(Boolean) ?? null;
+  const subscriptions = async (customer) => (await api.subscriptions.list({ customer, status: 'all', limit: 100 })).data;
+  const cancelsAt = (sub) => {
+    const at = sub.cancel_at ?? (sub.cancel_at_period_end ? sub.items.data[0]?.current_period_end : null);
+    return at ? new Date(at * 1000).toISOString() : null;
+  };
+
+  /** The user's Stripe customer id, creating the customer if there is none. */
+  async function ensureCustomer(user) {
+    if (user.stripeCustomerId) {
+      try {
+        const c = await api.customers.retrieve(user.stripeCustomerId);
+        if (!c.deleted) return c.id;
+      } catch (e) {
+        // E.g. after switching from a sandbox to the live account.
+        if (e.code !== 'resource_missing') throw e;
+      }
+    }
+    const c = await api.customers.create(
+      { email: user.email, name: user.name, metadata: { userId: user.id } },
+      // Two clicks at once get the same customer.
+      { idempotencyKey: `questival-customer-${user.id}-${user.stripeCustomerId ?? 'first'}` },
+    );
+    return c.id;
+  }
+
+  /** Portal page, on a given task if possible. */
+  async function portal(customer, returnUrl, flow = null) {
+    const base = { customer, return_url: returnUrl };
+    if (flow) {
+      const flow_data = { ...flow, after_completion: { type: 'redirect', redirect: { return_url: returnUrl } } };
+      try {
+        return (await api.billingPortal.sessions.create({ ...base, flow_data })).url;
+      } catch (e) {
+        // Stripe refuses a task the portal settings don't allow, or one that
+        // makes no sense now (cancelling twice). The plain portal still helps.
+        if (e.type !== 'StripeInvalidRequestError') throw e;
+        log.warn?.(`billing: portal refused ${flow.type}, opening the plain portal: ${e.message}`);
+      }
+    }
+    return (await api.billingPortal.sessions.create(base)).url;
+  }
+
+  return {
+    ensureCustomer,
+
+    /** Throws unless Stripe signed exactly these bytes, recently. */
+    verifyEvent: (rawBody, signature) => api.webhooks.constructEvent(rawBody, signature, env.STRIPE_WEBHOOK_SECRET),
+
+    /**
+     * Where to send someone who picked a paid plan: Checkout for a new
+     * subscription, the portal to change an existing one.
+     */
+    async buyUrl(customer, { userId, plan, successUrl, cancelUrl, portalUrl }) {
+      // Close checkouts left open in other tabs before looking for a
+      // subscription, so one can't be paid after this check.
+      const open = await api.checkout.sessions.list({ customer, status: 'open', limit: 100 });
+      for (const s of open.data) {
+        try {
+          await api.checkout.sessions.expire(s.id);
+        } catch (e) {
+          // It was paid or expired meanwhile; the list below shows which.
+          if (e.type !== 'StripeInvalidRequestError') throw e;
+        }
+      }
+      const current = (await subscriptions(customer)).find((s) => !ENDED.has(s.status));
+      if (current) {
+        const item = current.items.data[0];
+        const change = GRANTS.has(current.status) && planOf(current) !== plan;
+        return portal(customer, portalUrl, change ? {
+          type: 'subscription_update_confirm',
+          subscription_update_confirm: { subscription: current.id, items: [{ id: item.id, price: priceOfPlan[plan], quantity: 1 }] },
+        } : null);
+      }
+      const session = await api.checkout.sessions.create({
+        mode: 'subscription',
+        customer,
+        client_reference_id: userId,
+        line_items: [{ price: priceOfPlan[plan], quantity: 1 }],
+        subscription_data: { metadata: { userId } },
+        success_url: successUrl,
+        cancel_url: cancelUrl,
+      });
+      return session.url;
+    },
+
+    /** The customer portal, or its cancel page. */
+    async manageUrl(customer, { cancel = false, returnUrl }) {
+      const sub = cancel ? (await subscriptions(customer)).find((s) => !ENDED.has(s.status) && !cancelsAt(s)) : null;
+      return portal(customer, returnUrl, sub ? { type: 'subscription_cancel', subscription_cancel: { subscription: sub.id } } : null);
+    },
+
+    /** What the customer is entitled to right now, asked from Stripe. */
+    async entitlement(customer) {
+      const live = (await subscriptions(customer)).filter((s) => !ENDED.has(s.status));
+      const paid = live.filter((s) => GRANTS.has(s.status));
+      const known = paid.filter(planOf).sort((a, b) => PLAN_RANK.indexOf(planOf(b)) - PLAN_RANK.indexOf(planOf(a)));
+      // Failing makes Stripe retry and shows up in its dashboard. Guessing
+      // would drop a paying customer to the free plan.
+      if (paid.length && !known.length) throw new Error(`Subscription ${paid[0].id} has a price that is in neither STRIPE_PRICE_EXPLORER nor STRIPE_PRICE_LEGEND`);
+      if (paid.length > 1) log.warn?.(`billing: customer ${customer} has ${paid.length} paid subscriptions`);
+      const sub = known[0] ?? live[0];
+      return {
+        plan: known[0] ? planOf(known[0]) : 'free',
+        billingStatus: sub?.status ?? null,
+        billingCancelsAt: sub ? cancelsAt(sub) : null,
+      };
+    },
+  };
+}

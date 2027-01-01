@@ -313,10 +313,18 @@ async function submitQuiz() {
   try {
     state.capacity = (await api('/recommendations', { method: 'POST', body: { preferences: quizPrefs(), count: 1 } })).capacity;
   } catch { state.capacity = null; }
-  renderPlanPick($('#signup-plans'), state.pendingPlan, (id) => { state.pendingPlan = id; });
+  renderPlanPick($('#signup-plans'), state.pendingPlan, (id) => { state.pendingPlan = id; signupCopy(); });
+  signupCopy();
   $('#signup-error').textContent = '';
   $('#signup').showModal();
   $('#signup-name').focus();
+}
+
+// With payments on, a paid plan continues to Stripe after the account is made.
+const paysAtSignup = () => Boolean(state.meta.payments && state.plans.find((p) => p.id === state.pendingPlan)?.priceMonthly);
+function signupCopy() {
+  if (state.meta.payments) $('#signup-pay-note').textContent = paysAtSignup() ? 'You pay on Stripe\'s page next. Cancel any time.' : 'The free pass needs no card.';
+  $('#signup-submit').textContent = paysAtSignup() ? 'Continue to payment' : 'Reveal my quests';
 }
 
 // Warn before someone picks a plan that promises more quests a day than
@@ -346,6 +354,13 @@ async function submitSignup(e) {
     const body = { name: f.elements.name.value.trim(), plan: state.pendingPlan, preferences: quizPrefs(), timeZone: browserTimeZone(), email: f.elements.email.value.trim() };
     state.user = await api('/subscriptions', { method: 'POST', body });
     setSignedIn(true);
+    if (paysAtSignup()) {
+      try {
+        // A pending group invite stays stored and opens after the payment.
+        await goToBilling('/billing/checkout', { plan: state.pendingPlan });
+        return;
+      } catch (err) { toast(`Your free pass is ready, but checkout didn't open. ${err.message}`); }
+    }
     $('#signup').close();
     f.reset();
     await openDashboard();
@@ -429,6 +444,8 @@ function renderDashboard() {
   const letters = (user.preferences.delivery ?? 'app') !== 'app';
   $('#plan-name').textContent = plan.name;
   $('#plan-desc').textContent = `${planFeatures(plan)[0]} · ${plan.rerollsPerDay ? `${plan.rerollsPerDay} rerolls` : 'no rerolls'}${letters ? ' · Quest Post on' : ''}`;
+  const billing = billingNote(user.billing);
+  if (billing) $('#plan-desc').textContent = billing;
   const next = { free: 'explorer', explorer: 'legend' }[plan.id];
   $('#side-promo').hidden = !next;
   if (next) {
@@ -1071,13 +1088,57 @@ async function togglePush(on) {
   }
 }
 
+// ---------- payments (only when the server has Stripe set up) ----------
+/** Ask the API for a Stripe page and go there. */
+async function goToBilling(path, body) {
+  const { url } = await api(me(path), { method: 'POST', body });
+  location.assign(url);
+}
+
+function billingNote(billing) {
+  if (!billing) return '';
+  if (billing.cancelsAt) return `Your paid pass ends on ${new Date(billing.cancelsAt).toLocaleDateString([], { day: 'numeric', month: 'long' })}.`;
+  return ['active', 'trialing'].includes(billing.status) ? '' : 'Your last payment didn\'t go through. Update your card under Manage billing to get your pass back.';
+}
+
+// Back from Stripe. The plan changes when Stripe's webhook reaches the API,
+// usually within seconds, so check for a short while.
+async function afterBilling(result) {
+  if (!state.user) return;
+  if (result === 'cancelled') return toast('Checkout closed. Nothing was charged.');
+  const key = (u) => JSON.stringify([u.plan, u.billing]);
+  const before = key(state.user);
+  const paid = (u) => ['active', 'trialing'].includes(u.billing?.status);
+  const bought = result === 'success';
+  if (bought && !paid(state.user)) toast('Payment received. Setting up your pass…');
+  for (let i = 0; i < (bought ? 20 : 6); i++) {
+    let user;
+    try { user = await api(me('/billing')); } catch { user = null; }
+    if (!state.user) return; // signed out meanwhile
+    if (user && (key(user) !== before || (bought && paid(user)))) {
+      state.user = user;
+      await refreshDashboard();
+      const name = state.plans.find((p) => p.id === user.plan)?.name;
+      return toast(bought ? `You're on ${name} now` : 'Your pass is up to date');
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  if (bought) toast('Your payment is still being confirmed. Reload in a minute.');
+}
+
 function openPlans() {
   const box = $('#plans-dialog-list');
+  $('#plans-manage').hidden = !state.user.billing;
+  const note = billingNote(state.user.billing);
+  $('#plans-dialog-note').textContent = note;
+  $('#plans-dialog-note').hidden = !note;
   const render = () => box.replaceChildren(...state.plans.map((p) => el('button', {
     type: 'button', class: `plan-opt${p.id === state.user.plan ? ' current' : ''}`, 'aria-pressed': String(p.id === state.user.plan),
     onclick: async () => {
       if (p.id === state.user.plan) return;
       try {
+        if (state.meta.payments && p.priceMonthly) return await goToBilling('/billing/checkout', { plan: p.id });
+        if (state.user.billing) return await goToBilling('/billing/portal', { cancel: true });
         state.user = await api(me('/plan'), { method: 'PUT', body: { plan: p.id } });
         toast(`You're on ${p.name} now`);
         render();
@@ -1170,6 +1231,7 @@ function wire() {
   $('#signup-cancel').addEventListener('click', () => $('#signup').close());
   $('#signup').addEventListener('close', () => { $('#signup-to-signin').hidden = true; });
   $('#plans-dialog-close').addEventListener('click', () => $('#plans-dialog').close());
+  $('#plans-manage').addEventListener('click', () => goToBilling('/billing/portal', {}).catch((e) => toast(e.message)));
   $('#addon-cta').addEventListener('click', () => (state.user ? goQuiz({ editing: true, delivery: 'app+letters' }) : goQuiz({ delivery: 'app+letters' })));
   for (const b of ['#side-profile', '#tab-profile']) $(b).addEventListener('click', () => goQuiz({ editing: true }));
   $('#side-signout').addEventListener('click', signOut);
@@ -1191,11 +1253,13 @@ async function init() {
   renderPricing();
   renderHero();
 
-  // Links from emails and invites: ?login=TOKEN, ?join=CODE. Strip them from
+  // Links from emails and invites, and returns from Stripe: ?login=TOKEN,
+  // ?join=CODE, ?billing=success. Strip them from
   // the address bar right away so they don't end up in history or shares.
   const params = new URLSearchParams(location.search);
   const login = params.get('login');
   const join = params.get('join');
+  const billing = params.get('billing');
   if (location.search) history.replaceState(null, '', location.pathname + location.hash);
 
   if (login) {
@@ -1212,6 +1276,7 @@ async function init() {
   else show('home');
   if (join) openJoin(join);
   else resumePendingJoin();
+  if (billing) await afterBilling(billing);
 }
 
 init().catch(() => toast('Could not reach the server. Check your connection and reload.'));

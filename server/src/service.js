@@ -5,6 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { QUEST_BY_ID } from './data/quests.js';
 import { processPhoto } from './store/photos.js';
 import { buttonEmail } from './notify.js';
+import { BILLING_EVENTS } from './billing.js';
 import {
   FEEDBACK_REASONS, PLANS, addDays, buildTaste, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart,
   normalisePreferences, recommend, seasonContext, todayKey, weekStart,
@@ -44,6 +45,7 @@ export function createService({
   mailer = { configured: false, send: async () => false },
   pusher = { publicKey: null, send: async () => 'unconfigured' },
   weather = null, // (lat, lon, day) -> description or null
+  billing = null, // Stripe (billing.js); null means demo mode, where plans are free to change
   appUrl = 'http://localhost:3000',
   log = console,
 }) {
@@ -59,9 +61,10 @@ export function createService({
   async function present(user) {
     const today = dayOf(user);
     const start = weekStart(today);
-    const { lastNudgeDay, ...rest } = user;
+    const { lastNudgeDay, stripeCustomerId, billingStatus, billingCancelsAt, ...rest } = user;
     return {
       ...rest,
+      ...(billing ? { billing: billingStatus ? { status: billingStatus, cancelsAt: billingCancelsAt } : null } : {}),
       streak: currentStreak(user, today, planOf(user).streakProtection),
       week: { start, goal: user.weeklyGoal ?? 3, days: await db.completionDays(user.id, start) },
     };
@@ -243,10 +246,36 @@ export function createService({
     await saveDaily(user.id, await buildDaily(user, day, current.rerolls), { ifRerolls: current.rerolls });
   }
 
+  // Stripe's own error messages and status codes are for us, not the user.
+  async function askStripe(fn) {
+    try {
+      return await fn();
+    } catch (e) {
+      log.error?.(e);
+      throw Object.assign(new HttpError(502, 'The payment service didn\'t answer. Try again in a moment.'), { expose: true });
+    }
+  }
+
+  function needBilling() {
+    if (!billing) throw new HttpError(404, 'Payments are not set up on this server');
+  }
+
+  // Ask Stripe for the customer's current state instead of trusting the event:
+  // events can arrive late, twice or out of order.
+  async function syncBilling(customerId) {
+    const user = await db.getUserByStripeCustomer(customerId);
+    if (!user) return; // not one of ours, e.g. another product on the account
+    const seq = await db.nextBillingSeq(user.id);
+    const updated = await db.applyBilling(user.id, seq, await billing.entitlement(customerId));
+    if (!updated) return; // a later look-up was written first
+    await writeUser(updated);
+    if (updated.plan !== user.plan) await repickDaily(updated);
+  }
+
   return {
     plans: () => Object.values(PLANS),
 
-    capabilities: () => ({ push: pusher.publicKey, email: mailer.configured, feedbackReasons: FEEDBACK_REASONS }),
+    capabilities: () => ({ push: pusher.publicKey, email: mailer.configured, payments: Boolean(billing), feedbackReasons: FEEDBACK_REASONS }),
 
     previewCapacity: (rawPrefs) => dailyCapacity(normalisePreferences(rawPrefs)),
 
@@ -262,7 +291,8 @@ export function createService({
       if (!PLANS[plan]) throw new HttpError(400, 'Unknown plan');
       if (!isValidTimeZone(timeZone)) throw new HttpError(400, 'Unknown time zone');
       const user = await db.createUser({ name, email: normEmail(email), timeZone, preferences: normalisePreferences(preferences) });
-      const withPlan = plan === 'free' ? user : await db.updateUser(user.id, { plan });
+      // With payments on everyone starts free; Checkout and the webhook do the rest.
+      const withPlan = plan === 'free' || billing ? user : await db.updateUser(user.id, { plan });
       return { user: await present(await writeUser(withPlan)), session: await startSession(user.id) };
     },
 
@@ -358,11 +388,76 @@ export function createService({
     async changePlan(id, plan) {
       if (!PLANS[plan]) throw new HttpError(400, 'Unknown plan');
       await loadUser(id);
-      // Payment would be captured here (e.g. Stripe Checkout + webhook)
-      // before the plan is switched.
+      if (billing) {
+        if (plan !== 'free') throw new HttpError(402, 'Paid plans start at checkout');
+        // Leaving a paid plan from before payments were on is fine. A real
+        // subscription has to end in Stripe, or it would keep charging.
+        if ((await db.getUser(id)).billingStatus) throw new HttpError(409, 'Cancel your subscription under Manage billing');
+      }
       const user = await db.updateUser(id, { plan });
       await repickDaily(user);
       return present(await writeUser(user));
+    },
+
+    // ---------- payments ----------
+    /** Where to send the user to buy or switch to a paid plan. */
+    async checkout(id, plan) {
+      needBilling();
+      if (!PLANS[plan]?.priceMonthly) throw new HttpError(400, 'Pick a paid plan');
+      const user = await db.getUser(id);
+      if (!user) throw new HttpError(404, 'User not found');
+      // Without an email there is no way back into the account once the session ends.
+      if (!user.email) throw new HttpError(400, 'A paid plan needs a pass with an email address, so you can sign in again');
+      return askStripe(async () => {
+        const customer = await billing.ensureCustomer(user);
+        // Saved before anyone can pay, so the webhook always finds the user.
+        if (customer !== user.stripeCustomerId) await writeUser(await db.updateUser(id, { stripeCustomerId: customer }));
+        return {
+          url: await billing.buyUrl(customer, {
+            userId: id, plan, successUrl: link({ billing: 'success' }), cancelUrl: link({ billing: 'cancelled' }), portalUrl: link({ billing: 'portal' }),
+          }),
+        };
+      });
+    },
+
+    /** Where to send the user to change card, see invoices or cancel. */
+    async billingPortal(id, { cancel = false } = {}) {
+      needBilling();
+      const user = await db.getUser(id);
+      if (!user?.stripeCustomerId) throw new HttpError(409, 'There is no subscription to manage yet');
+      return askStripe(async () => ({ url: await billing.manageUrl(user.stripeCustomerId, { cancel, returnUrl: link({ billing: 'portal' }) }) }));
+    },
+
+    /** The user straight from the database, for the page that waits for a payment to land. */
+    async freshUser(id) {
+      const user = await db.getUser(id);
+      if (!user) throw new HttpError(404, 'User not found');
+      return present(await writeUser(user));
+    },
+
+    /** One webhook delivery. Throws on failure, so Stripe sends it again. */
+    async billingEvent(rawBody, signature) {
+      needBilling();
+      let event;
+      try {
+        event = billing.verifyEvent(rawBody, signature);
+      } catch {
+        throw new HttpError(400, 'Invalid signature');
+      }
+      if (await db.hasStripeEvent(event.id)) return { received: true, duplicate: true };
+      const c = event.data?.object?.customer;
+      const customerId = typeof c === 'string' ? c : c?.id;
+      if (BILLING_EVENTS.has(event.type) && customerId) {
+        try {
+          await syncBilling(customerId);
+        } catch (e) {
+          log.error?.(e);
+          throw new HttpError(500, 'Event not handled');
+        }
+      }
+      // Recorded last: a failure above must not mark it as done.
+      await db.addStripeEvent(event.id, event.type);
+      return { received: true };
     },
 
     async todaysQuests(id) {

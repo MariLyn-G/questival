@@ -14,6 +14,7 @@ import { createCache } from './store/cache.js';
 import { createPhotoStore } from './store/photos.js';
 import { createMailer, createPusher } from './notify.js';
 import { createWeather } from './weather.js';
+import { createBilling } from './billing.js';
 
 const WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../web');
 
@@ -60,6 +61,7 @@ export async function buildApp({
   // Where the site lives; sign-in and invite links point here.
   appUrl = process.env.APP_URL || `http://localhost:${process.env.PORT ?? 3000}`,
   cronSecret = process.env.CRON_SECRET || null,
+  billing = createBilling(), // null (demo mode) unless the STRIPE_* variables are set
   secureCookies = process.env.NODE_ENV === 'production',
 } = {}) {
   const app = Fastify({
@@ -71,7 +73,7 @@ export async function buildApp({
   await db.init();
   if (cronSecret && cronSecret.length < 32) throw new Error('CRON_SECRET must be at least 32 characters');
   const service = createService({
-    db, cache, photos, mailer, pusher, appUrl, log: app.log,
+    db, cache, photos, mailer, pusher, billing, appUrl, log: app.log,
     weather: weather === undefined ? createWeather({ cache }) : weather,
     ...(now ? { now } : {}),
   });
@@ -115,17 +117,18 @@ export async function buildApp({
     }
   });
 
+  // Before the routes: a plugin only inherits the handler that is set when it registers.
+  app.setErrorHandler((err, req, reply) => {
+    const status = err.statusCode ?? 500;
+    if (status >= 500) req.log.error(err);
+    reply.code(status).send({ error: status >= 500 && !err.expose ? 'Internal error' : err.message });
+  });
+
   await app.register(api, { prefix: '/api', service, secureCookies, cronSecret });
 
   if (serveStatic && fs.existsSync(WEB_DIR)) {
     await app.register(fastifyStatic, { root: WEB_DIR, maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0 });
   }
-
-  app.setErrorHandler((err, req, reply) => {
-    const status = err.statusCode ?? 500;
-    if (status >= 500) req.log.error(err);
-    reply.code(status).send({ error: status >= 500 ? 'Internal error' : err.message });
-  });
 
   app.addHook('onClose', async () => {
     await Promise.allSettled([db.close(), cache.close()]);

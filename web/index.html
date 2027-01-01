@@ -483,7 +483,7 @@
   <dialog id="signup" aria-labelledby="signup-title">
     <form id="signup-form" class="dialog-body">
       <h2 id="signup-title">Save your quester card</h2>
-      <p class="dialog-note">Pick a pass and tell us what to call you. Your email is how you sign in later: we send a one-time link, no password. This is a demo, so no card is needed and nothing is charged.</p>
+      <p class="dialog-note">Pick a pass and tell us what to call you. Your email is how you sign in later: we send a one-time link, no password. <span id="signup-pay-note">This is a demo, so no card is needed and nothing is charged.</span></p>
       <fieldset class="plan-pick" id="signup-plans">
         <legend class="sr-only">Plan</legend>
       </fieldset>
@@ -501,8 +501,10 @@
   <dialog id="plans-dialog" aria-labelledby="plans-dialog-title">
     <div class="dialog-body">
       <h2 id="plans-dialog-title">Change your pass</h2>
+      <p class="dialog-note" id="plans-dialog-note" hidden></p>
       <div class="plan-pick" id="plans-dialog-list"></div>
       <div class="dialog-actions">
+        <button type="button" class="btn btn-white btn-md btn3d" id="plans-manage" hidden>Manage billing</button>
         <button type="button" class="btn btn-white btn-md btn3d" id="plans-dialog-close">Close</button>
       </div>
     </div>
