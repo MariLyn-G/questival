@@ -5,6 +5,7 @@ A subscription that sends you **side quests**: small real-life adventures picked
 - Take the quiz to get a free preview of quests picked for you, no account needed.
 - Two plans: Wanderer (free, 1 personalised quest a day) and Explorer ($4.99 a month or $35 a year, 3 a day, group quests).
 - Complete quests to earn XP, build streaks and level up. Paid plans can reroll quests they don't like.
+- Browse quests and hobby ideas by cost, free or paid. Every plan sees all of them.
 - Sign in with a one-time email link. Rate quests 👍/👎, set a weekly goal to bank streak freezes, get a daily reminder by email or push, invite friends to group quests (Explorer), and share a quest card.
 
 ## Architecture
@@ -127,6 +128,7 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | GET | `/api/meta` | Interest categories and personality traits |
 | GET | `/api/plans` | Subscription plans |
 | GET | `/api/quests` | Full quest catalogue |
+| GET | `/api/hobbies` | Hobby ideas, free and paid (`budget` is the cost to start) |
 | POST | `/api/recommendations` | Anonymous preview `{ preferences, count }` |
 | POST | `/api/subscriptions` | Subscribe `{ name, email?, plan?, preferences, timeZone? }` (IANA name, default UTC). Starts a session. With payments on the account always starts free |
 | POST | `/api/auth/link` | Email a one-time sign-in link `{ email }`. Same answer whether or not the email exists |
