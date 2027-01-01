@@ -268,6 +268,6 @@ Each card explains why it was picked, for example "You're into food" or "Fits yo
 
 ## Roadmap / known gaps
 
-- **Payments**: a refund or dispute in Stripe doesn't end the subscription; cancel it there too. The Quest Post add-on isn't charged.
+- **Payments**: a refund or dispute in Stripe doesn't end the subscription; cancel it there too.
 - **Reminders**: one hourly pass over all opted-in users; batch it or move it to a queue past a few thousand.
 - **Catalogue**: move quests to Postgres with an admin UI.

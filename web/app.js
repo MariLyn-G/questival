@@ -29,17 +29,12 @@ const BOLDS = [
   { label: 'Throw me in', sub: 'Strangers, stages, the unknown', v: 3 },
 ];
 const ENERGIES = [{ label: 'Low', v: 1 }, { label: 'Some', v: 2 }, { label: 'Lots', v: 3 }];
-const DELIVERIES = [
-  { label: 'App only', sub: 'Daily drops on your phone', v: 'app' },
-  { label: 'App + letters', sub: 'Plus printed quests by mail each month', v: 'app+letters' },
-  { label: 'Letters only', sub: 'Unplugged: printed quests each month', v: 'letters' },
-];
-const PILL_COLORS = { time: '#B9A8FF', budget: '#FFD23F', bold: '#8BE8FF', energy: '#FF9A52', delivery: '#FF4D8D' };
+const PILL_COLORS = { time: '#B9A8FF', budget: '#FFD23F', bold: '#8BE8FF', energy: '#FF9A52' };
 
 const state = {
   meta: null, plans: [], catalog: [], user: null, today: null, history: [],
   pendingPlan: 'free', editing: false, featuredId: null, filter: 'all', timer: null, groups: [], reasonsOpen: null,
-  quiz: { interests: new Set(['urban', 'food']), social: 40, minutes: 60, budget: 1, boldness: 2, energy: 2, delivery: 'app', touched: new Set() },
+  quiz: { interests: new Set(['urban', 'food']), social: 40, minutes: 60, budget: 1, boldness: 2, energy: 2, touched: new Set() },
 };
 
 // ---------- utilities ----------
@@ -189,23 +184,17 @@ function renderPricing() {
       el('ul', { class: 'price-list' }, ...planFeatures(p).map((f) => el('li', {}, icon('i-check'), f))),
       el('button', { type: 'button', class: `btn ${cls} btn3d`, text: cta, onclick: () => (state.user ? openPlans() : goQuiz({ plan: p.id })) }));
   }));
-  const post = state.meta.addons?.find((a) => a.id === 'questPost');
-  if (post) {
-    $('#addon-price').textContent = `+$${post.priceMonthly}`;
-    for (const n of $$('.js-cards')) n.textContent = String(post.cardsPerMonth);
-  }
 }
 
 // =====================================================================
 // QUIZ
 // =====================================================================
-function goQuiz({ plan, interest, delivery, editing = false } = {}) {
+function goQuiz({ plan, interest, editing = false } = {}) {
   state.editing = editing;
   if (plan) state.pendingPlan = plan;
   const q = state.quiz;
   if (editing && state.user) loadPrefsIntoQuiz(state.user.preferences);
   if (interest) { q.interests.add(interest); q.touched.add('interests'); }
-  if (delivery) { q.delivery = delivery; q.touched.add('delivery'); }
   $('#quiz-kicker').textContent = editing ? 'YOUR PROFILE' : '2-MINUTE VIBE QUIZ';
   $('#quiz-title').textContent = editing ? 'Tune your quester profile' : 'Build your quester profile';
   $('#quiz-submit').replaceChildren(editing ? 'Save my profile' : 'Reveal my quests', icon('i-arrow'));
@@ -218,8 +207,8 @@ function loadPrefsIntoQuiz(p) {
   q.interests = new Set(p.interests);
   q.social = p.social === 'solo' ? 15 : p.social === 'group' ? 85 : 50;
   q.minutes = TIMES.reduce((best, t) => (Math.abs(t.v - p.minutes) < Math.abs(best.v - p.minutes) ? t : best)).v;
-  q.budget = p.budget; q.boldness = p.boldness; q.energy = p.energy; q.delivery = p.delivery ?? 'app';
-  q.touched = new Set(['interests', 'social', 'time', 'budget', 'bold', 'energy', 'delivery']);
+  q.budget = p.budget; q.boldness = p.boldness; q.energy = p.energy;
+  q.touched = new Set(['interests', 'social', 'time', 'budget', 'bold', 'energy']);
 }
 
 function quizPrefs() {
@@ -228,7 +217,7 @@ function quizPrefs() {
   return {
     interests: [...q.interests],
     traits: social === 'solo' ? ['introvert'] : social === 'group' ? ['extrovert'] : [],
-    social, minutes: q.minutes, budget: q.budget, boldness: q.boldness, energy: q.energy, delivery: q.delivery,
+    social, minutes: q.minutes, budget: q.budget, boldness: q.boldness, energy: q.energy,
   };
 }
 
@@ -254,9 +243,6 @@ function renderQuiz() {
   one('#q-budget', BUDGETS, 'budget', 'budget');
   one('#q-bold', BOLDS, 'bold', 'boldness');
   one('#q-energy', ENERGIES, 'energy', 'energy');
-  one('#q-delivery', DELIVERIES, 'delivery', 'delivery');
-  const letters = q.delivery !== 'app';
-  $('#letter-note').hidden = !letters;
 
   $('#q-social').value = String(q.social);
   const socialLabel = q.social < 35 ? 'Solo-first' : q.social > 65 ? 'Crowd-powered' : 'Flexible';
@@ -279,10 +265,10 @@ function renderQuiz() {
     el('div', { class: 'trait-row' }, el('span', { text: label }), el('span', { text: String(val) })),
     el('div', { class: 'trait-bar' }, el('span', { class: fill, vars: { '--w': `${val}%` } })))));
   const tags = [TIMES.find((t) => t.v === q.minutes)?.label ?? fmtMin(q.minutes), q.budget === 0 ? 'Free' : `Budget ${'$'.repeat(q.budget)}`,
-    ...[...q.interests].slice(0, 3).map((c) => cat(c).label), ...(letters ? ['Quest Post'] : [])];
+    ...[...q.interests].slice(0, 3).map((c) => cat(c).label)];
   $('#qc-tags').replaceChildren(...tags.map((t) => el('span', { text: t })));
 
-  const pct = Math.round((q.touched.size / 7) * 100);
+  const pct = Math.round((q.touched.size / 6) * 100);
   $('#qp-pct').textContent = `${pct}%`;
   $('#qp-fill').style.setProperty('width', `${pct}%`);
   $('#qc-sample-note').textContent = state.editing ? 'Saving re-picks today\'s unfinished quests' : 'Unlocks when you finish the quiz';
@@ -441,9 +427,8 @@ function renderDashboard() {
   $('#level-sub').textContent = xps.length ? `Each quest earns ${Math.min(...xps)} to ${Math.max(...xps)} XP.` : '';
 
   // plan + promo
-  const letters = (user.preferences.delivery ?? 'app') !== 'app';
   $('#plan-name').textContent = plan.name;
-  $('#plan-desc').textContent = `${planFeatures(plan)[0]} · ${plan.rerollsPerDay ? `${plan.rerollsPerDay} rerolls` : 'no rerolls'}${letters ? ' · Quest Post on' : ''}`;
+  $('#plan-desc').textContent = `${planFeatures(plan)[0]} · ${plan.rerollsPerDay ? `${plan.rerollsPerDay} rerolls` : 'no rerolls'}`;
   const billing = billingNote(user.billing);
   if (billing) $('#plan-desc').textContent = billing;
   const next = { free: 'explorer', explorer: 'legend' }[plan.id];
@@ -1292,7 +1277,6 @@ function wire() {
   $('#signup').addEventListener('close', () => { $('#signup-to-signin').hidden = true; });
   $('#plans-dialog-close').addEventListener('click', () => $('#plans-dialog').close());
   $('#plans-manage').addEventListener('click', () => goToBilling('/billing/portal', {}).catch((e) => toast(e.message)));
-  $('#addon-cta').addEventListener('click', () => (state.user ? goQuiz({ editing: true, delivery: 'app+letters' }) : goQuiz({ delivery: 'app+letters' })));
   for (const b of ['#side-profile', '#tab-profile']) $(b).addEventListener('click', () => goQuiz({ editing: true }));
   $('#side-signout').addEventListener('click', signOut);
   $('#plan-change').addEventListener('click', openPlans);

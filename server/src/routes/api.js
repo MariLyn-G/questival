@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import { CATALOGUE, CATEGORIES, QUESTS, TEMPLATE_COUNT } from '../data/quests.js';
-import { ADDONS, DELIVERY, FEEDBACK_REASONS, TRAITS } from '../engine/recommend.js';
+import { DELIVERY, FEEDBACK_REASONS, TRAITS } from '../engine/recommend.js';
 import multipart from '@fastify/multipart';
 import { EmailTakenError } from '../store/db.js';
 import { MAX_UPLOAD_BYTES, PhotoError } from '../store/photos.js';
@@ -80,8 +80,6 @@ export default async function api(app, { service, secureCookies = false, cronSec
     traits: Object.keys(TRAITS),
     questCount: QUESTS.length,
     templateCount: TEMPLATE_COUNT,
-    delivery: DELIVERY,
-    addons: Object.values(ADDONS),
     ...service.capabilities(),
   }));
 

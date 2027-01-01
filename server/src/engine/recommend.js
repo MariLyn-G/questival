@@ -23,13 +23,8 @@ export const PLANS = {
   legend: { id: 'legend', name: 'Legend', priceMonthly: 9.99, questsPerDay: 5, rerollsPerDay: 10, streakProtection: true, groupQuests: true, earlySeasonal: true },
 };
 
-// Quest Post: printed quest cards mailed monthly, an add-on to any plan.
-// $3.99/month including shipping. Mail fulfilment is not built yet.
-export const ADDONS = {
-  questPost: { id: 'questPost', name: 'Quest Post', priceMonthly: 3.99, cardsPerMonth: 4 },
-};
-
-// How quests reach the user: in the app, by mail, or both.
+// How quests reach the user. Only 'app' is offered: Quest Post (printed cards
+// by mail) is on hold. The others stay valid for profiles that picked them.
 export const DELIVERY = ['app', 'app+letters', 'letters'];
 
 export const DEFAULT_PREFERENCES = Object.freeze({
