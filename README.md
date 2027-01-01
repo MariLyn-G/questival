@@ -127,6 +127,9 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | GET | `/api/auth/me` | The signed-in user, or 204 |
 | POST | `/api/auth/logout` | End the session |
 | GET | `/api/users/:id` | Profile, XP, streak, freezes, this week's progress |
+| DELETE | `/api/users/:id` | Delete the account, its data and photos. No undo |
+| POST | `/api/users/:id/email` | Add or change the email `{ email }`: sends a confirmation link. Same answer whether or not the address has an account |
+| POST | `/api/auth/email` | Confirm the new email with the link's token `{ token }` |
 | PUT | `/api/users/:id/settings` | `{ weeklyGoal?, nudge?: { email, push, hour }, location?: { lat, lon } \| null }` |
 | PUT | `/api/users/:id/quests/:questId/feedback` | `{ vote: 1 \| -1 \| 0, reasons? }` |
 | POST | `/api/users/:id/quests/:questId/group` | Start a group quest (Legend), returns the invite link |
@@ -176,7 +179,7 @@ A photo can be added when a quest is completed, or later the same day. `server/s
 - The EXIF orientation is applied first, so portrait photos stay upright.
 - Limits: 8 MB per upload, 40 megapixels after decoding (against decompression bombs), 30 uploads an hour per IP.
 - Photos are stored as `PHOTO_DIR/<userId>/<photoId>-full.webp`. Ids are UUIDs and are checked again before any path is built.
-- Storage is local disk by default (`PHOTO_DIR`, default `server/data/photos`; a Docker volume in compose). Set `PHOTO_S3_BUCKET`, `PHOTO_S3_ENDPOINT`, `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` to use S3-compatible storage (Cloudflare R2, AWS S3, MinIO) instead. Needed for more than one host, or any host whose disk is wiped on restart.
+- Storage is local disk by default (`PHOTO_DIR`, default `server/data/photos`; a Docker volume in compose). Set `PHOTO_S3_BUCKET`, `PHOTO_S3_ENDPOINT`, `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` to use S3-compatible storage (Cloudflare R2, AWS S3, MinIO) instead. Needed for more than one host, or any host whose disk is wiped on restart. The credentials must be allowed to read, write, delete and list objects; an R2 "Object Read & Write" token is.
 - iPhones: the file picker doesn't ask for HEIC, so iOS Safari converts photos to JPEG before upload. The prebuilt sharp can't decode HEIC itself.
 - Only the signed-in owner can fetch a photo.
 
@@ -191,7 +194,17 @@ A photo can be added when a quest is completed, or later the same day. `server/s
 
 Signing up starts a session. Later, `POST /api/auth/link` emails a link to `APP_URL/?login=<token>`; the page posts the token to `/api/auth/verify`. Tokens are 256-bit random, single use, expire after 20 minutes, and only their SHA-256 hash is stored. Sessions last 60 days in an `HttpOnly`, `SameSite=Lax` cookie scoped to `/api` (`Secure` in production); the database again stores only the hash. Link requests are limited per IP and to 5 an hour per email.
 
-Accounts made before sign-in existed were identified by an id in the browser. Those with an email sign in with a link; those without one can't be recovered.
+Accounts made before sign-in existed were identified by an id in the browser. Those with an email sign in with a link; those without one can't be recovered. An account with no email that is still signed in somewhere can add one in Settings.
+
+### Changing or adding an email
+
+`POST /api/users/:id/email` sends a link (`APP_URL/?confirm=<token>`) to the new address, and the account switches only when it is opened. The link works once, expires after 60 minutes, and is replaced if the user asks again. It can be opened on a device that isn't signed in, and doesn't sign that device in. If the address already has an account, its owner gets an email saying so and the requester sees the same answer as always. Requests are limited per IP, to 5 an hour per account and 5 an hour per new address. After a switch, unused sign-in links stop working and the old address gets a notice.
+
+### Deleting an account
+
+Settings → Delete account, or `DELETE /api/users/:id`. It removes the photos (everything under the user's folder, on disk or in S3/R2), then the user row. Completions, daily lists, sessions, sign-in and email links, feedback, group memberships and push subscriptions cascade. If photo storage is down the account stays, so the user can try again. Cached copies are cleared and a marker in the cache makes every request with an old cookie fail from that moment.
+
+Group quests the user started stay for the other members, with no owner: invites then say "A friend". A group with nobody else in it is deleted.
 
 ## Group quests and share cards
 
@@ -203,7 +216,6 @@ Each card explains why it was picked, for example "You're into food" or "Fits yo
 
 ## Roadmap / known gaps
 
-- **Account**: changing email and deleting an account aren't built yet.
 - **Payments**: changing plan is free in demo mode. Wire up Stripe Checkout and a webhook in `service.changePlan`.
 - **Reminders**: one hourly pass over all opted-in users; batch it or move it to a queue past a few thousand. Emails need a one-click unsubscribe link (today: Settings).
 - **Catalogue**: move quests to Postgres with an admin UI.

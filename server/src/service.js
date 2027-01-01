@@ -5,6 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { QUEST_BY_ID } from './data/quests.js';
 import { processPhoto } from './store/photos.js';
 import { buttonEmail } from './notify.js';
+import { EmailTakenError } from './store/db.js';
 import {
   FEEDBACK_REASONS, PLANS, addDays, buildTaste, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart,
   normalisePreferences, recommend, seasonContext, todayKey, weekStart,
@@ -18,6 +19,8 @@ export const TIME_ZONE_CHANGE_DAYS = 7;
 export const SESSION_DAYS = 60;
 export const LOGIN_LINK_MINUTES = 20;
 const LINKS_PER_EMAIL_PER_HOUR = 5;
+export const EMAIL_LINK_MINUTES = 60;
+const EMAIL_CHANGES_PER_HOUR = 5; // per account and per new address
 // Group quests: up to this many people, open to join and complete for a
 // couple of days after the quest's day, with a little bonus XP.
 export const GROUP_MAX = 8;
@@ -50,6 +53,10 @@ export function createService({
   const userKey = (id) => `user:${id}`;
   const dailyKey = (id, day) => `daily:${id}:${day}`;
   const sessionKey = (hash) => `sess:${hash}`;
+  // Set while and after an account is deleted. Checked on every signed-in
+  // request, so a request that was already running can't put the session back
+  // in the cache and revive it. Outlives anything such a request could cache.
+  const goneKey = (id) => `gone:${id}`;
   const planOf = (user) => PLANS[user.plan] ?? PLANS.free;
   const dayOf = (user) => todayKey(now(), user.timeZone);
   const link = (params) => `${appUrl.replace(/\/$/, '')}/?${new URLSearchParams(params)}`;
@@ -297,18 +304,120 @@ export function createService({
     async sessionUser(token) {
       if (!token) return null;
       const hash = hashToken(token);
-      const cached = await cache.get(sessionKey(hash));
-      if (cached) return cached;
-      const s = await db.getSession(hash);
-      if (!s || s.expiresAt <= now().toISOString()) return null;
-      await cache.set(sessionKey(hash), s.userId, USER_TTL);
-      return s.userId;
+      let userId = await cache.get(sessionKey(hash));
+      if (!userId) {
+        const s = await db.getSession(hash);
+        if (!s || s.expiresAt <= now().toISOString()) return null;
+        userId = s.userId;
+        await cache.set(sessionKey(hash), userId, USER_TTL);
+      }
+      return (await cache.get(goneKey(userId))) ? null : userId;
     },
 
     async logout(token) {
       if (!token) return;
       const hash = hashToken(token);
       await Promise.all([db.deleteSession(hash), cache.del(sessionKey(hash))]);
+    },
+
+    // ---------- account ----------
+    /**
+     * Emails a confirmation link to a new address. The account keeps its
+     * current one until the link is opened. An address that already has an
+     * account gets a different email but the caller gets the same answer.
+     */
+    async requestEmailChange(id, rawEmail) {
+      const user = await loadUser(id);
+      const email = normEmail(rawEmail);
+      if (email === user.email) throw new HttpError(400, 'That is already your email');
+      for (const key of [`mailchange:${id}`, `mailconfirm:${hashToken(email)}`]) {
+        if ((await cache.incr(key, 3600)) > EMAIL_CHANGES_PER_HOUR) throw new HttpError(429, 'Too many tries. Wait an hour and try again.');
+      }
+      const token = newToken();
+      // Saved even when the address is taken, so both cases do the same work.
+      await db.saveEmailToken(hashToken(token), id, email, new Date(now().getTime() + EMAIL_LINK_MINUTES * 60_000).toISOString());
+      const taken = await db.getUserByEmail(email);
+      // These go to an address nobody has confirmed, so they must not repeat
+      // anything the requester typed (such as their name): that would let
+      // them write to strangers through us.
+      const url = taken ? link({}) : link({ confirm: token });
+      const mail = taken
+        ? {
+          subject: 'You already have a Questival account',
+          heading: 'You already have an account',
+          body: 'Someone asked to use this address for another Questival account. It already belongs to yours, so nothing changed. To sign in, ask for a sign-in link on the site.',
+          button: 'Open Questival',
+        }
+        : {
+          subject: 'Confirm your email for Questival',
+          heading: 'Confirm your email',
+          body: `Open this link to use this address to sign in to Questival. It works once and expires in ${EMAIL_LINK_MINUTES} minutes.`,
+          button: 'Confirm this email',
+        };
+      const footer = 'If you didn\'t ask for this, ignore this email.';
+      let sent = false;
+      try {
+        sent = await mailer.send({
+          to: email, subject: mail.subject, text: `${mail.body}\n${url}\n\n${footer}`, html: buttonEmail({ ...mail, url, footer }),
+        });
+      } catch (e) {
+        log.error?.(e);
+      }
+      if (!sent) throw new HttpError(503, 'The email could not be sent. Try again later.');
+    },
+
+    /**
+     * Opened from the email, maybe on another device, so it doesn't need a
+     * session and doesn't start one.
+     */
+    async confirmEmailChange(token) {
+      let result;
+      try {
+        result = await db.confirmEmail(hashToken(token), now());
+      } catch (e) {
+        // Only someone who can read mail for this address gets here.
+        if (e instanceof EmailTakenError) throw new HttpError(409, 'That email already has its own Questival account. Sign in with it instead.');
+        throw e;
+      }
+      if (!result) throw new HttpError(400, 'That link has expired or was already used. Ask for a new one in Settings.');
+      const { user, previous } = result;
+      await writeUser(user);
+      if (previous && previous !== user.email) {
+        const body = 'The email on your Questival account was changed, and this address no longer signs in to it. If that wasn\'t you, someone else has access to your account.';
+        try {
+          await mailer.send({ to: previous, subject: 'Your Questival email was changed', text: body, html: buttonEmail({ heading: 'Your email was changed', body, button: 'Open Questival', url: link({}) }) });
+        } catch (e) {
+          log.error?.(e);
+        }
+      }
+      return { email: user.email };
+    },
+
+    /**
+     * Deletes the account for good: photos, then the user with everything
+     * that hangs off it, then cached copies. Photos go first because without
+     * the account there would be no way to retry them.
+     */
+    async deleteAccount(id) {
+      try {
+        await photos?.removeAll(id);
+      } catch (e) {
+        log.error?.(e);
+        throw new HttpError(503, 'Your photos could not be deleted, so your account is still here. Try again in a few minutes.');
+      }
+      await cache.set(goneKey(id), true, 2 * USER_TTL);
+      let removed;
+      try {
+        removed = await db.deleteUser(id);
+      } catch (e) {
+        await cache.del(goneKey(id));
+        throw e;
+      }
+      if (removed) {
+        await cache.del(userKey(id), ...removed.sessions.map(sessionKey), ...removed.days.map((day) => dailyKey(id, day)));
+      }
+      // A photo that was uploading during the first pass.
+      try { await photos?.removeAll(id); } catch (e) { log.error?.(e); }
     },
 
     async getUser(id) {

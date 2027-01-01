@@ -8,7 +8,7 @@ import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
 import api from './routes/api.js';
-import { createService } from './service.js';
+import { HttpError, createService } from './service.js';
 import { createDb } from './store/db.js';
 import { createCache } from './store/cache.js';
 import { createPhotoStore } from './store/photos.js';
@@ -115,17 +115,19 @@ export async function buildApp({
     }
   });
 
+  // Must come before the routes: a plugin keeps the handler that is set when
+  // it is registered.
+  app.setErrorHandler((err, req, reply) => {
+    const status = err.statusCode ?? 500;
+    if (status >= 500) req.log.error(err);
+    reply.code(status).send({ error: status >= 500 && !(err instanceof HttpError) ? 'Internal error' : err.message });
+  });
+
   await app.register(api, { prefix: '/api', service, secureCookies, cronSecret });
 
   if (serveStatic && fs.existsSync(WEB_DIR)) {
     await app.register(fastifyStatic, { root: WEB_DIR, maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0 });
   }
-
-  app.setErrorHandler((err, req, reply) => {
-    const status = err.statusCode ?? 500;
-    if (status >= 500) req.log.error(err);
-    reply.code(status).send({ error: status >= 500 ? 'Internal error' : err.message });
-  });
 
   app.addHook('onClose', async () => {
     await Promise.allSettled([db.close(), cache.close()]);
