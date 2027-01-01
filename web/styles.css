@@ -553,6 +553,23 @@ dialog::backdrop { background: rgb(22 17 43 / .55); }
 .g-member.done { background: var(--lime); }
 .g-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .qc-group-btn { align-self: flex-start; }
+.qc-together { display: flex; flex-wrap: wrap; gap: 10px; }
+.btn-wrap { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+
+/* ---------- crews ---------- */
+.crew-card { display: flex; flex-direction: column; gap: 14px; border: 2.5px solid var(--ink); border-radius: 20px; padding: 18px; }
+.crew-card .group-item { align-self: stretch; }
+.crew-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.crew-name { font-family: var(--display); font-weight: 800; font-size: 22px; overflow-wrap: anywhere; min-width: 0; }
+.crew-note { font-size: 15px; font-weight: 600; color: var(--muted); }
+.g-member { overflow-wrap: anywhere; }
+.dialog-wide { width: min(720px, calc(100% - 32px)); }
+.album { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 12px; }
+.album .dialog-note { grid-column: 1 / -1; }
+.album-photo { text-decoration: none; font-weight: 700; font-size: 14px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.album-photo img { width: 100%; aspect-ratio: 1; object-fit: cover; display: block; border: 2.5px solid var(--ink); border-radius: 16px; background: var(--bg); }
+.crew-member { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; font-weight: 700; overflow-wrap: anywhere; }
+.dialog-body label.qc-photo-btn { flex-direction: row; align-items: center; }
 
 /* ---------- settings & dialogs ---------- */
 .set-group { display: flex; flex-direction: column; gap: 10px; padding-top: 6px; border-top: 2px dashed var(--pale); }

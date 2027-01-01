@@ -118,13 +118,15 @@ test('counts invited sign-ups and completions, without the owner', async () => {
   const group = (await app.inject({ method: 'POST', url: `/api/users/${host.user.id}/quests/${quest.id}/group`, headers: { cookie: host.cookie } })).json();
   const friend = await signUp({ invite: group.code });
   assert.ok(!('invited' in friend.user), 'not part of the profile');
+  const crew = await db.createCrew({ userId: friend.user.id, name: 'Crew', code: `crew-${Date.now().toString(36)}` });
+  await signUp({ invite: crew.code });
   await signUp({ invite: 'no-such-group' });
   await app.inject({ method: 'POST', url: `/api/users/${host.user.id}/quests/${quest.id}/complete`, headers: { cookie: host.cookie } });
 
   const after = (await stats(owner)).json();
   const week1 = (r) => r.cohorts.reduce((n, c) => n + c.weeks[0].active, 0);
-  assert.equal(after.people - before.people, 3);
-  assert.equal(after.invited - before.invited, 1);
+  assert.equal(after.people - before.people, 4);
+  assert.equal(after.invited - before.invited, 2, 'by group and by crew');
   assert.equal(week1(after) - week1(before), 1);
 
   // Four weeks on, the host comes back.

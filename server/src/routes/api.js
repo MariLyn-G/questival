@@ -314,6 +314,48 @@ export default async function api(app, { service, secureCookies = false, cronSec
   app.post('/groups/:code/complete', { schema: { params: groupParams, body: noteBody }, preHandler: signedIn },
     async (req) => service.completeGroup(req.params.code, req.userId, req.body?.note ?? null));
 
+  // ---------- crews ----------
+  const crewRoute = (extra = {}) => ({ params: { type: 'object', required: ['crewId', ...Object.keys(extra)], properties: { crewId: { type: 'string', format: 'uuid' }, ...extra } } });
+  const groupCode = groupParams.properties.code;
+
+  app.get('/users/:id/crews', { schema: { params: userIdParams }, preHandler: self }, async (req) => service.listCrews(req.params.id));
+
+  app.post('/users/:id/crews', {
+    preHandler: self,
+    schema: {
+      params: userIdParams,
+      body: { type: 'object', required: ['name'], additionalProperties: false, properties: { name: { type: 'string', minLength: 1, maxLength: 40 } } },
+    },
+  }, async (req) => service.createCrew(req.params.id, req.body.name));
+
+  // Anyone with the link sees the crew's name and size, nothing about its members.
+  app.get('/crews/join/:code', { schema: { params: groupParams } }, async (req) => {
+    await authenticate(req);
+    return service.previewCrew(req.params.code, req.userId);
+  });
+
+  app.post('/crews/join/:code', { schema: { params: groupParams }, preHandler: signedIn },
+    async (req) => service.joinCrew(req.params.code, req.userId));
+
+  app.get('/crews/:crewId', { schema: crewRoute(), preHandler: signedIn }, async (req) => service.getCrew(req.params.crewId, req.userId));
+
+  app.post('/crews/:crewId/link', { schema: crewRoute(), preHandler: signedIn }, async (req) => service.resetCrewLink(req.params.crewId, req.userId));
+
+  app.delete('/crews/:crewId/members/me', { schema: crewRoute(), preHandler: signedIn },
+    async (req) => service.leaveCrew(req.params.crewId, req.userId, req.userId));
+
+  app.delete('/crews/:crewId/members/:memberId', { schema: crewRoute({ memberId: { type: 'string', format: 'uuid' } }), preHandler: signedIn },
+    async (req) => service.leaveCrew(req.params.crewId, req.userId, req.params.memberId));
+
+  app.post('/crews/:crewId/quests/:questId', { schema: crewRoute({ questId: questParams.properties.questId }), preHandler: signedIn },
+    async (req) => service.startCrewQuest(req.params.crewId, req.userId, req.params.questId));
+
+  // Share or take back your own photo of a crew quest.
+  app.put('/crews/:crewId/album/:code', { schema: crewRoute({ code: groupCode }), preHandler: signedIn },
+    async (req) => service.shareCrewPhoto(req.params.crewId, req.params.code, req.userId));
+  app.delete('/crews/:crewId/album/:code', { schema: crewRoute({ code: groupCode }), preHandler: signedIn },
+    async (req) => service.unshareCrewPhoto(req.params.crewId, req.params.code, req.userId));
+
   // ---------- statistics ----------
   app.get('/stats/retention', { preHandler: signedIn }, async (req, reply) => {
     reply.header('cache-control', 'no-store');
@@ -400,6 +442,18 @@ export default async function api(app, { service, secureCookies = false, cronSec
       if (e instanceof PhotoError) return reply.code(e.statusCode).send({ error: e.message });
       throw e;
     }
+  });
+
+  app.get('/crews/:crewId/photos/:photoId', {
+    preHandler: signedIn,
+    schema: {
+      ...crewRoute({ photoId: { type: 'string', format: 'uuid' } }),
+      querystring: { type: 'object', additionalProperties: false, properties: { size: { type: 'string', enum: ['full', 'thumb'] } } },
+    },
+  }, async (req, reply) => {
+    const image = await service.getCrewPhoto(req.params.crewId, req.params.photoId, req.userId, req.query.size ?? 'full');
+    // Short, unlike your own photos: the member can take it back.
+    return reply.type('image/webp').header('cache-control', 'private, max-age=300').send(image);
   });
 
   app.get('/users/:id/history', { schema: { params: userIdParams }, preHandler: self }, async (req) => service.history(req.params.id));

@@ -6,11 +6,11 @@ import { QUEST_BY_ID } from './data/quests.js';
 import { processPhoto } from './store/photos.js';
 import { buttonEmail } from './notify.js';
 import { BILLING_EVENTS } from './billing.js';
-import { EmailTakenError } from './store/db.js';
+import { EmailTakenError, GROUP_OPEN_DAYS } from './store/db.js';
 import { buildRetention, retentionSince } from './retention.js';
 import {
   FEEDBACK_REASONS, PLANS, addDays, buildTaste, currentPlanId, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart,
-  normalisePreferences, recommend, seasonContext, todayKey, weekStart,
+  normalisePreferences, recommend, seasonContext, todayKey, weekStart, weeklyStreak,
 } from './engine/recommend.js';
 
 const USER_TTL = 300; // seconds
@@ -24,16 +24,20 @@ const LINKS_PER_EMAIL_PER_HOUR = 5;
 export const EMAIL_LINK_MINUTES = 60;
 const EMAIL_CHANGES_PER_HOUR = 5; // per account and per new address
 // Group quests: up to this many people, open to join and complete for a
-// couple of days after the quest's day, with a little bonus XP.
+// couple of days after the quest's day (GROUP_OPEN_DAYS), with a little bonus XP.
 export const GROUP_MAX = 8;
-export const GROUP_OPEN_DAYS = 2;
 export const GROUP_BONUS_XP = 10;
+// Crews each person can be in. One paying member unlocks a crew for everyone,
+// so without a limit one plan could serve any number of groups.
+export const CREWS_MAX = 5;
 // A reminder goes out in the first few hours after the chosen hour, so an
 // hourly cron that misses a run still delivers it.
 const NUDGE_WINDOW_HOURS = 4;
 
 export const hashToken = (t) => createHash('sha256').update(String(t)).digest('hex');
 const newToken = () => randomBytes(32).toString('base64url');
+// Longer than a one-time group's code: a crew link doesn't expire.
+const newCrewCode = () => randomBytes(12).toString('base64url');
 const normEmail = (e) => (e ? String(e).trim().toLowerCase() : null);
 const roundCoord = (v) => Math.round(v * 10) / 10;
 
@@ -165,6 +169,15 @@ export function createService({
     return 0;
   }
 
+  // A crew's week counts once two members finished the same crew quest. It is
+  // the week the quest was started in, which is the same for every time zone.
+  async function countCrewWeek(userId, questId, day) {
+    for (const g of await db.listUserGroups(userId, addDays(day, -GROUP_OPEN_DAYS))) {
+      if (!g.crewId || g.questId !== questId) continue;
+      if ((await db.groupMembers(g.id)).filter((m) => m.done).length >= 2) await db.addCrewWeek(g.crewId, weekStart(g.day));
+    }
+  }
+
   /** `linkEmail`: the address whose sign-in link was opened, if that is what started it. */
   async function startSession(userId, linkEmail = null) {
     const token = newToken();
@@ -197,6 +210,69 @@ export function createService({
       max: GROUP_MAX,
       // Only members see who else is in and who has finished.
       members: isMember ? members.map((m) => ({ name: m.name, done: m.done, you: m.userId === viewer.id })) : null,
+    };
+  }
+
+  const crewActive = (members) => members.some((m) => planOf(m).together);
+
+  /** The crew and its members, for someone in it. Others get a 404, so a crew id alone reveals nothing. */
+  async function memberCrew(crewId, userId) {
+    const [crew, members] = await Promise.all([db.getCrew(crewId), db.crewMembers(crewId)]);
+    if (!crew || !members.some((m) => m.userId === userId)) throw new HttpError(404, 'You are not in this crew');
+    return { crew, members, active: crewActive(members), isManager: members[0].userId === userId };
+  }
+
+  function needActive(active) {
+    if (!active) throw new HttpError(403, 'This crew is paused. It needs at least one member on a paid plan.');
+  }
+
+  async function crewQuest(crewId, code, userId) {
+    const group = await db.getGroupByCode(code);
+    if (group?.crewId !== crewId || !(await db.groupMembers(group.id)).some((m) => m.userId === userId)) throw new HttpError(404, 'You are not in this crew quest');
+    return group;
+  }
+
+  // A paused crew keeps everything, but only shows its members, its streak, the
+  // quests still open and, so they can be taken back, the viewer's own photos.
+  async function crewView({ crew, members, active, isManager }, viewer, { history = false } = {}) {
+    const today = dayOf(viewer);
+    const openSince = addDays(today, -GROUP_OPEN_DAYS);
+    const [weeks, all] = await Promise.all([db.crewWeeks(crew.id), db.listCrewQuests(crew.id, history ? {} : { sinceDay: openSince })]);
+    const quests = active ? all : all.filter((g) => g.day >= openSince || g.members.some((m) => m.userId === viewer.id && m.sharedPhotoId));
+    const photoUrl = (id) => `/api/crews/${crew.id}/photos/${id}`;
+    return {
+      id: crew.id,
+      name: crew.name,
+      inviteUrl: link({ crew: crew.code }),
+      active,
+      isManager,
+      max: GROUP_MAX,
+      streak: weeklyStreak(weeks, today),
+      weekDone: weeks.includes(weekStart(today)),
+      // Ids only for the manager, who needs them to remove someone.
+      members: members.map((m, i) => ({ name: m.name, you: m.userId === viewer.id, manager: i === 0, ...(isManager ? { id: m.userId } : {}) })),
+      quests: quests.map((g) => {
+        const mine = g.members.find((m) => m.userId === viewer.id);
+        return {
+          code: g.code,
+          quest: QUEST_BY_ID.get(g.questId) ?? null,
+          day: g.day,
+          openUntil: addDays(g.day, GROUP_OPEN_DAYS),
+          open: groupOpen(g, viewer),
+          bonusXp: GROUP_BONUS_XP,
+          startedBy: members.find((m) => m.userId === g.ownerId)?.name ?? null,
+          members: g.members.map((m) => ({ name: m.name, done: Boolean(m.doneDay), you: m === mine })),
+          // `mine` is null for quests from before the viewer joined.
+          mine: mine ? {
+            done: Boolean(mine.doneDay),
+            canAddPhoto: mine.doneDay === today,
+            photo: mine.sharedPhotoId ? 'shared' : mine.photoId ? 'private' : null,
+          } : null,
+          photos: g.members.filter((m) => m.sharedPhotoId && (active || m === mine)).map((m) => ({
+            by: m.name, you: m === mine, full: photoUrl(m.sharedPhotoId), thumb: `${photoUrl(m.sharedPhotoId)}?size=thumb`,
+          })),
+        };
+      }),
     };
   }
 
@@ -348,7 +424,7 @@ export function createService({
       if (!PLANS[plan]) throw new HttpError(400, 'Unknown plan');
       if (!isValidTimeZone(timeZone)) throw new HttpError(400, 'Unknown time zone');
       // A code that no longer works must not stop anyone from signing up.
-      const invited = Boolean(invite && await db.getGroupByCode(invite));
+      const invited = Boolean(invite && ((await db.getGroupByCode(invite)) ?? (await db.getCrewByCode(invite))));
       const user = await db.createUser({ name, email: normEmail(email), timeZone, preferences: normalisePreferences(preferences), invited });
       // With payments on everyone starts free; Checkout and the webhook do the rest.
       const withPlan = plan === 'free' || billing ? user : await db.updateUser(user.id, { plan });
@@ -699,6 +775,7 @@ export function createService({
         await cache.set(dailyKey(id, day), daily, DAILY_TTL);
       }
       await writeUser(result.user);
+      await countCrewWeek(id, questId, day);
       return {
         user: await present(result.user),
         xpEarned: result.alreadyDone ? 0 : xp,
@@ -754,7 +831,6 @@ export function createService({
     // ---------- group quests ----------
     async createGroup(id, questId) {
       const user = await loadUser(id);
-      if (!planOf(user).groupQuests) throw new HttpError(403, 'Group quests come with the Explorer pass');
       const day = dayOf(user);
       const daily = await getDaily(user, day);
       if (!daily.quests.some((q) => q.id === questId)) throw new HttpError(400, 'That quest is not on today\'s list');
@@ -767,14 +843,15 @@ export function createService({
 
     async getGroup(code, viewerId = null) {
       const group = await db.getGroupByCode(code);
-      if (!group) throw new HttpError(404, 'That invite link doesn\'t work. Ask for a new one.');
+      // Crew quests are joined through the crew, never by their own code.
+      if (!group || group.crewId) throw new HttpError(404, 'That invite link doesn\'t work. Ask for a new one.');
       return groupView(group, viewerId ? await loadUser(viewerId) : null);
     },
 
     async joinGroup(code, id) {
       const user = await loadUser(id);
       const group = await db.getGroupByCode(code);
-      if (!group) throw new HttpError(404, 'That invite link doesn\'t work. Ask for a new one.');
+      if (!group || group.crewId) throw new HttpError(404, 'That invite link doesn\'t work. Ask for a new one.');
       if (!groupOpen(group, user)) throw new HttpError(410, 'This group quest has ended');
       if (!(await db.addGroupMember(group.id, id, GROUP_MAX))) throw new HttpError(409, 'This group is full');
       return groupView(group, user);
@@ -784,8 +861,11 @@ export function createService({
       const user = await loadUser(id);
       const group = await db.getGroupByCode(code);
       if (!group) throw new HttpError(404, 'Group not found');
-      if (!(await db.groupMembers(group.id)).some((m) => m.userId === id)) throw new HttpError(403, 'Join the group first');
+      const mine = (await db.groupMembers(group.id)).find((m) => m.userId === id);
+      if (!mine) throw new HttpError(403, 'Join the group first');
       if (!groupOpen(group, user)) throw new HttpError(410, 'This group quest has ended');
+      // The group stays open for days, but its quest and bonus count once.
+      if (mine.done) return { user: await present(user), xpEarned: 0, alreadyDone: true, goalReached: false, usedFreezes: 0 };
       const day = dayOf(user);
       const daily = await getDaily(user, day);
       // On the user's own list (the host, usually): a normal completion.
@@ -797,6 +877,7 @@ export function createService({
       });
       if (!result) throw new HttpError(404, 'User not found');
       await writeUser(result.user);
+      await countCrewWeek(id, group.questId, day);
       return {
         user: await present(result.user),
         xpEarned: result.alreadyDone ? 0 : quest.xp + GROUP_BONUS_XP,
@@ -809,7 +890,104 @@ export function createService({
     async listGroups(id) {
       const user = await loadUser(id);
       const groups = await db.listUserGroups(id, addDays(dayOf(user), -GROUP_OPEN_DAYS - 1));
-      return Promise.all(groups.map((g) => groupView(g, user)));
+      return Promise.all(groups.filter((g) => !g.crewId).map((g) => groupView(g, user)));
+    },
+
+    // ---------- crews: groups that keep going ----------
+    async createCrew(id, name) {
+      const user = await loadUser(id);
+      if (!planOf(user).together) throw new HttpError(403, 'Starting a crew needs a paid plan. Joining one is free.');
+      if (!name.trim()) throw new HttpError(400, 'Give your crew a name');
+      const crew = await db.createCrew({ userId: id, name: name.trim(), code: newCrewCode() }, CREWS_MAX);
+      if (!crew) throw new HttpError(409, `You can be in up to ${CREWS_MAX} crews`);
+      return crewView(await memberCrew(crew.id, id), user);
+    },
+
+    async listCrews(id) {
+      const user = await loadUser(id);
+      const crews = await db.listUserCrews(id);
+      return Promise.all(crews.map(async (c) => crewView(await memberCrew(c.id, id), user)));
+    },
+
+    /** One crew with its whole history and album. */
+    async getCrew(crewId, id) {
+      return crewView(await memberCrew(crewId, id), await loadUser(id), { history: true });
+    },
+
+    /** What an invite link shows before joining: no names of people. */
+    async previewCrew(code, viewerId = null) {
+      const crew = await db.getCrewByCode(code);
+      if (!crew) throw new HttpError(404, 'That crew link doesn\'t work any more. Ask for a new one.');
+      const members = await db.crewMembers(crew.id);
+      return { name: crew.name, size: members.length, max: GROUP_MAX, isMember: members.some((m) => m.userId === viewerId) };
+    },
+
+    async joinCrew(code, id) {
+      const user = await loadUser(id);
+      const crew = await db.getCrewByCode(code);
+      const result = crew
+        ? await db.joinCrew(crew.id, id, { maxMembers: GROUP_MAX, maxCrews: CREWS_MAX, openSince: addDays(dayOf(user), -GROUP_OPEN_DAYS) })
+        : 'gone';
+      if (result === 'gone') throw new HttpError(404, 'That crew link doesn\'t work any more. Ask for a new one.');
+      if (result === 'full') throw new HttpError(409, 'This crew is full');
+      if (result === 'limit') throw new HttpError(409, `You can be in up to ${CREWS_MAX} crews. Leave one first.`);
+      return crewView(await memberCrew(crew.id, id), user);
+    },
+
+    /** A new invite link. The old one stops working. */
+    async resetCrewLink(crewId, id) {
+      const { isManager } = await memberCrew(crewId, id);
+      if (!isManager) throw new HttpError(403, 'Only the crew\'s longest-standing member can do that');
+      await db.setCrewCode(crewId, newCrewCode());
+      return this.getCrew(crewId, id);
+    },
+
+    /** Leave, or remove someone as the manager. Their shared photos leave with them. */
+    async leaveCrew(crewId, id, memberId) {
+      const { isManager } = await memberCrew(crewId, id);
+      if (memberId !== id) {
+        if (!isManager) throw new HttpError(403, 'Only the crew\'s longest-standing member can do that');
+        // Otherwise the old link would let them straight back in.
+        await db.setCrewCode(crewId, newCrewCode());
+      }
+      await db.leaveCrew(crewId, memberId);
+      return { ok: true };
+    },
+
+    async startCrewQuest(crewId, id, questId) {
+      const user = await loadUser(id);
+      needActive((await memberCrew(crewId, id)).active);
+      const day = dayOf(user);
+      const daily = await getDaily(user, day);
+      if (!daily.quests.some((q) => q.id === questId)) throw new HttpError(400, 'That quest is not on today\'s list');
+      if (QUEST_BY_ID.get(questId).social === 'solo') throw new HttpError(400, 'That one is a solo quest');
+      const group = await db.createCrewQuest({ crewId, ownerId: id, questId, day, code: randomBytes(6).toString('base64url') });
+      if (!group) throw new HttpError(409, 'Your crew already has a quest today');
+      return crewView(await memberCrew(crewId, id), user);
+    },
+
+    /** Put the photo from your own log in the album. Photos never get there by themselves. */
+    async shareCrewPhoto(crewId, code, id) {
+      needActive((await memberCrew(crewId, id)).active);
+      const group = await crewQuest(crewId, code, id);
+      if (!(await db.shareGroupPhoto(group.id, id))) throw new HttpError(409, 'Finish the quest and add a photo first');
+      return this.getCrew(crewId, id);
+    },
+
+    /** Works in a paused crew too: taking a photo back must always be possible. */
+    async unshareCrewPhoto(crewId, code, id) {
+      await memberCrew(crewId, id);
+      const group = await crewQuest(crewId, code, id);
+      await db.unshareGroupPhoto(group.id, id);
+      return this.getCrew(crewId, id);
+    },
+
+    async getCrewPhoto(crewId, photoId, id, size) {
+      const { active } = await memberCrew(crewId, id);
+      const ownerId = await db.crewPhotoOwner(crewId, photoId);
+      if (!ownerId) throw new HttpError(404, 'Photo not found');
+      if (ownerId !== id) needActive(active);
+      return photos.read(ownerId, photoId, size);
     },
 
     // ---------- reminders ----------

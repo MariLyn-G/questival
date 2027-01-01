@@ -170,7 +170,7 @@ test('rain pushes outdoor quests down and the weather shows on today', async () 
 });
 
 // ---------- groups ----------
-test('group quests: Explorer hosts, friends join by link and complete for bonus XP', async () => {
+test('group quests: a friend hosts, others join by link and complete for bonus XP', async () => {
   clock = new Date('2026-12-02T12:00:00Z');
   const host = await subscribe({ plan: 'explorer', preferences: { interests: ['social'], social: 'group', budget: 2, minutes: 1440 } });
   const today = (await call('GET', `/api/users/${host.id}/quests/today`)).body;
@@ -180,7 +180,7 @@ test('group quests: Explorer hosts, friends join by link and complete for bonus 
 
   const free = await subscribe();
   const freeQuest = (await call('GET', `/api/users/${free.id}/quests/today`)).body.quests[0];
-  assert.equal((await call('POST', `/api/users/${free.id}/quests/${freeQuest.id}/group`)).status, 403, 'hosting is an Explorer feature');
+  assert.equal((await call('POST', `/api/users/${free.id}/quests/${freeQuest.id}/group`)).status, freeQuest.social === 'solo' ? 400 : 200, 'hosting is free');
 
   const g = (await call('POST', `/api/users/${host.id}/quests/${quest.id}/group`)).body;
   const other = today.quests.find((q) => q.id !== quest.id && q.social !== 'solo');

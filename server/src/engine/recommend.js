@@ -17,11 +17,11 @@ export const TRAITS = {
   nature: { reason: 'Gets you outside', categories: { outdoors: 1.5 }, tags: { nature: 1, gardening: 0.5 } },
 };
 
+// `together`: unlocks crews (ongoing groups). One member with it is enough.
 export const PLANS = {
-  free: { id: 'free', name: 'Wanderer', priceMonthly: 0, priceYearly: 0, questsPerDay: 1, rerollsPerDay: 0, streakProtection: false, groupQuests: false, earlySeasonal: false, together: false },
+  free: { id: 'free', name: 'Wanderer', priceMonthly: 0, priceYearly: 0, questsPerDay: 1, rerollsPerDay: 0, streakProtection: false, earlySeasonal: false, together: false },
   // The prices are only shown; what people pay is set in Stripe (README, Payments).
-  // `together` is for things friends keep up over time: ongoing groups, shared streaks, albums.
-  explorer: { id: 'explorer', name: 'Explorer', priceMonthly: 4.99, priceYearly: 35, questsPerDay: 3, rerollsPerDay: 3, streakProtection: true, groupQuests: true, earlySeasonal: true, together: true },
+  explorer: { id: 'explorer', name: 'Explorer', priceMonthly: 4.99, priceYearly: 35, questsPerDay: 3, rerollsPerDay: 3, streakProtection: true, earlySeasonal: true, together: true },
 };
 
 // Legend was a second paid plan. Explorer took over its features.
@@ -462,4 +462,17 @@ function seasonalReason(quest, season) {
   if (quest.seasons.includes(season.name)) return `In season: ${season.name}`;
   if (season.early && quest.seasons.includes(season.early)) return `Explorer early access: ${season.early}`;
   return false;
+}
+
+/**
+ * Consecutive weeks a crew finished a quest together. `weeks` holds the
+ * Mondays of those weeks. The week in progress doesn't break the streak.
+ */
+export function weeklyStreak(weeks, today) {
+  const done = new Set(weeks);
+  const latest = [...done].sort().at(-1);
+  if (!latest || latest < addDays(weekStart(today), -7)) return 0;
+  let n = 0;
+  for (let w = latest; done.has(w); w = addDays(w, -7)) n++;
+  return n;
 }

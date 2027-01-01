@@ -171,10 +171,10 @@
           <div class="week-mini"><span class="on">M</span><span class="on">T</span><span class="on">W</span><span class="on">T</span><span class="now">F</span><span class="todo">S</span><span class="todo">S</span></div>
         </div>
         <div class="tile tile-party">
-          <span class="eyebrow">EXPLORER PASS</span>
+          <span class="eyebrow">BETTER TOGETHER</span>
           <div class="avatars"><span class="av bg-lime">AN</span><span class="av bg-lilac">LV</span><span class="av bg-yellow">MK</span><span class="av av-add">+</span></div>
           <h3>Quests made for doing with friends.</h3>
-          <p>Group quests and early access to seasonal packs.</p>
+          <p>Invite friends to a quest on any plan. Explorer adds a crew with a shared streak and photo album.</p>
         </div>
         <div class="tile tile-log">
           <div class="tl-copy">
@@ -216,7 +216,7 @@
     <section id="pricing" class="section wrap">
       <div class="section-head center">
         <h2>Pick your quest pass</h2>
-        <p>Start free. Upgrade for more quests and quests with friends.</p>
+        <p>Start free. Upgrade for more quests and a crew with your friends.</p>
       </div>
       <div class="pricing" id="pricing-cards"></div>
     </section>
@@ -336,7 +336,7 @@
       <div class="side-promo" id="side-promo">
         <span class="orb orb-lime orb-70 promo-orb"></span>
         <span class="eyebrow" id="promo-kicker">EXPLORER PASS</span>
-        <span class="promo-title" id="promo-title">3 quests a day, and quests with friends</span>
+        <span class="promo-title" id="promo-title">3 quests a day, and a crew with a shared album</span>
         <button type="button" class="btn btn-ink btn-sm btn3d shadow-violet" id="promo-btn">Upgrade</button>
       </div>
     </nav>
@@ -423,6 +423,12 @@
       <section id="groups" aria-label="Group quests" class="panel" hidden>
         <div class="panel-head"><h2>Group quests</h2><span class="panel-note" id="groups-note"></span></div>
         <ul class="group-list" id="group-list"></ul>
+      </section>
+
+      <section id="crews" aria-label="Crews" class="panel">
+        <div class="panel-head"><h2>Crews</h2><button type="button" class="btn btn-lime btn-sm btn3d" id="crew-start">Start a crew</button></div>
+        <p class="dialog-note" id="crew-intro"></p>
+        <ul class="group-list" id="crew-list"></ul>
       </section>
 
       <section id="log" aria-label="Quest log" class="panel">
@@ -532,7 +538,7 @@
     <form id="delete-form" class="dialog-body" autocomplete="off">
       <h2 id="delete-title">Delete your account?</h2>
       <p class="dialog-note">This erases your profile, quest log, notes, photos, XP, streak and reminders, and signs you out on every device. It can't be undone.</p>
-      <p class="dialog-note">Group quests you started stay open for the friends who joined, without your name.</p>
+      <p class="dialog-note">Group quests you started stay open for the friends who joined, without your name. Photos you shared with a crew leave its album.</p>
       <p class="dialog-note" id="delete-billing" hidden>Your paid pass is cancelled right away. The time you already paid for isn't refunded.</p>
       <label for="delete-confirm">Type DELETE to confirm<input name="confirm" id="delete-confirm" required autocapitalize="characters" spellcheck="false" /></label>
       <p class="error" id="delete-error" role="alert"></p>
@@ -551,6 +557,43 @@
       <div class="dialog-actions">
         <button type="button" class="btn btn-white btn-md btn3d" id="invite-close">Close</button>
         <button type="button" class="btn btn-lime btn-md btn3d" id="invite-share"><svg class="ico" aria-hidden="true"><use href="#i-share" /></svg>Share link</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="crew-new" aria-labelledby="crew-new-title">
+    <form id="crew-new-form" class="dialog-body" autocomplete="off">
+      <h2 id="crew-new-title">Start a crew</h2>
+      <p class="dialog-note">For a couple, a family or up to 8 friends. Your plan covers everyone in it.</p>
+      <label for="crew-new-name">Crew name<input name="name" id="crew-new-name" required maxlength="40" /></label>
+      <p class="dialog-note small">Anyone with the invite link can see this name.</p>
+      <p class="error" id="crew-new-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-white btn-md btn3d" id="crew-new-cancel">Back</button>
+        <button type="submit" class="btn btn-lime btn-md btn3d" id="crew-new-submit">Start crew</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="crew" class="dialog-wide" aria-labelledby="crew-title">
+    <div class="dialog-body">
+      <div><h2 id="crew-title"></h2><p class="dialog-note" id="crew-sub"></p></div>
+      <section class="set-group" aria-labelledby="crew-album-h">
+        <h3 id="crew-album-h">Album</h3>
+        <p class="dialog-note small">Only photos members chose to share. Everyone in the crew sees them, and so does anyone who joins later.</p>
+        <div class="album" id="crew-album"></div>
+      </section>
+      <section class="set-group" aria-labelledby="crew-history-h">
+        <h3 id="crew-history-h">History</h3>
+        <div class="group-list" id="crew-history"></div>
+      </section>
+      <section class="set-group" aria-labelledby="crew-members-h">
+        <h3 id="crew-members-h">Members</h3>
+        <ul class="group-list" id="crew-members"></ul>
+        <div class="dialog-actions start" id="crew-actions"></div>
+      </section>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-lime btn-md btn3d" id="crew-close">Done</button>
       </div>
     </div>
   </dialog>

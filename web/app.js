@@ -6,6 +6,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 // A group invite opened before signing up waits here until there's an account.
 const PENDING_JOIN = 'questival:pendingJoin';
+const PENDING_CREW = 'questival:pendingCrew'; // the same for a crew's link
 
 // ---------- category look (colour, icon, quester class) ----------
 const CAT = {
@@ -35,7 +36,7 @@ const PILL_COLORS = { time: '#B9A8FF', budget: '#FFD23F', bold: '#8BE8FF', energ
 const state = {
   meta: null, plans: [], catalog: [], user: null, today: null, history: [],
   pendingOffer: 'free', editing: false, featuredId: null, filter: 'all', cost: 'all', galleryMax: 6,
-  hobbies: [], hobbyCost: 'all', hobbyMax: 6, dashHobbyCost: 'all', dashHobbyPage: 0, timer: null, groups: [], reasonsOpen: null,
+  hobbies: [], hobbyCost: 'all', hobbyMax: 6, dashHobbyCost: 'all', dashHobbyPage: 0, timer: null, groups: [], crews: [], reasonsOpen: null,
   quiz: { interests: new Set(['urban', 'food']), social: 40, minutes: 60, budget: 1, boldness: 2, energy: 2, touched: new Set() },
 };
 
@@ -227,7 +228,8 @@ function planFeatures(p) {
     p.questsPerDay === 1 ? '1 quest a day' : `${p.questsPerDay} quests a day`,
     p.rerollsPerDay ? `${p.rerollsPerDay} rerolls a day` : 'Quester profile and quest log',
     p.streakProtection ? 'One missed day a week keeps your streak' : 'XP, levels and badges',
-    ...(p.groupQuests ? ['Group quests with friends'] : []),
+    'Invite friends to any group quest',
+    ...(p.together ? ['A crew for you and your friends: shared streak, photo album and history'] : []),
     ...(p.earlySeasonal ? ['Seasonal quests a week early'] : []),
   ];
 }
@@ -418,7 +420,7 @@ async function submitSignup(e) {
   btn.disabled = true;
   try {
     const body = { name: f.elements.name.value.trim(), plan: pendingOffer().plan.id, preferences: quizPrefs(), timeZone: browserTimeZone(), email: f.elements.email.value.trim() };
-    const invite = storage.get(PENDING_JOIN);
+    const invite = storage.get(PENDING_JOIN) ?? storage.get(PENDING_CREW);
     if (invite) body.invite = invite;
     state.user = await api('/subscriptions', { method: 'POST', body });
     setSignedIn(true);
@@ -459,10 +461,10 @@ async function openDashboard() {
 }
 
 async function refreshDashboard() {
-  const [user, today, history, groups] = await Promise.all([
-    api(me()), api(me('/quests/today')), api(me('/history')).catch(() => []), api(me('/groups')).catch(() => []),
+  const [user, today, history, groups, crews] = await Promise.all([
+    api(me()), api(me('/quests/today')), api(me('/history')).catch(() => []), api(me('/groups')).catch(() => []), api(me('/crews')).catch(() => []),
   ]);
-  Object.assign(state, { user, today, history, groups });
+  Object.assign(state, { user, today, history, groups, crews });
   syncTimeZone();
   if (!today.quests.some((q) => q.id === state.featuredId && !q.completed)) {
     state.featuredId = (today.quests.find((q) => !q.completed) ?? today.quests[0])?.id ?? null;
@@ -518,7 +520,7 @@ function renderDashboard() {
   if (next) {
     const np = state.plans.find((p) => p.id === next);
     $('#promo-kicker').textContent = `${np.name.toUpperCase()} PASS`;
-    $('#promo-title').textContent = `${np.questsPerDay} quests a day, and quests with friends`;
+    $('#promo-title').textContent = `${np.questsPerDay} quests a day, and a crew with a shared album`;
   }
 
   const wx = state.today.context?.weather;
@@ -530,6 +532,7 @@ function renderDashboard() {
   renderBadges();
   renderDashHobbies();
   renderGroups();
+  renderCrews();
   renderLog();
 }
 
@@ -558,13 +561,13 @@ function renderDrop(plan) {
       el('button', { type: 'button', class: 'btn btn-lime btn3d', text: 'Accept quest', onclick: () => { const a = accepted(); a.add(q.id); setAccepted(a); renderDashboard(); } }),
       el('button', { type: 'button', class: 'btn btn-white btn3d', disabled: left === 0, onclick: reroll, title: left === 0 ? 'The Explorer pass includes rerolls' : null },
         icon('i-reroll'), 'Reroll', el('span', { class: 'count-tag', text: String(left) })),
-      inviteButton(q, plan));
+      inviteButtons(q));
   } else if (status === 'active') {
     const note = el('textarea', { class: 'qc-note', id: 'qc-note', rows: '2', maxlength: '500', placeholder: 'How did it go? (optional, shows in your quest log)', 'aria-label': 'Note about this quest' });
     const picker = photoPicker();
     actions = el('div', { class: 'qc-actions qc-actions-col' }, note, picker.node,
       el('button', { type: 'button', class: 'btn btn-ink btn3d', onclick: (e) => complete(q, e.currentTarget, note.value, picker.file()) }, icon('i-check'), 'I did it, mark complete'),
-      inviteButton(q, plan));
+      inviteButtons(q));
   } else {
     const entry = state.history.find((h) => h.questId === q.id && h.day === state.today.day);
     actions = el('div', { class: 'qc-actions-col' },
@@ -630,10 +633,13 @@ async function sendFeedback(q, vote, reasons) {
 }
 
 // ---------- group quests ----------
-function inviteButton(q, plan) {
+function inviteButtons(q) {
   if (q.social === 'solo' || q.completed) return null;
-  if (!plan.groupQuests) return null;
-  return el('button', { type: 'button', class: 'btn btn-white btn-sm btn3d qc-group-btn', onclick: () => startGroup(q) }, icon('i-people'), 'Invite friends');
+  // A crew does one quest a day, so a crew that has one isn't offered again.
+  const free = state.crews.filter((c) => c.active && !c.quests.some((x) => x.day === state.today.day));
+  return el('div', { class: 'qc-together' },
+    el('button', { type: 'button', class: 'btn btn-white btn-sm btn3d', onclick: () => startGroup(q) }, icon('i-people'), 'Invite friends'),
+    ...free.map((c) => el('button', { type: 'button', class: 'btn btn-white btn-sm btn3d btn-wrap', onclick: (e) => startCrewQuest(c, q, e.currentTarget) }, icon('i-flame'), `Do it with ${c.name}`)));
 }
 
 async function startGroup(q) {
@@ -750,7 +756,10 @@ async function openJoin(code) {
 
 function resumePendingJoin() {
   const code = storage.get(PENDING_JOIN);
-  if (code && state.user) openJoin(code);
+  const crew = storage.get(PENDING_CREW);
+  if (!state.user) return;
+  if (code) openJoin(code);
+  else if (crew) openCrewJoin(crew);
 }
 
 function rewardToasts(r) {
@@ -758,6 +767,236 @@ function rewardToasts(r) {
   if (r.usedFreezes) extra.push(`A streak freeze saved your ${r.user.streak - 1}-day streak`);
   if (r.goalReached) extra.push('Weekly goal hit: you banked a streak freeze');
   if (extra.length) setTimeout(() => toast(extra.join('. ')), 2900);
+}
+
+// ---------- crews: groups that keep going ----------
+const crewPath = (c, path = '') => `/crews/${c.id}${path}`;
+const weeks = (n) => `${n}-week streak`;
+
+function setCrew(c) {
+  // The detail view carries the whole history; the dashboard shows open quests.
+  const summary = { ...c, quests: c.quests.filter((q) => q.open) };
+  const i = state.crews.findIndex((x) => x.id === c.id);
+  if (i < 0) state.crews.push(summary);
+  else state.crews[i] = summary;
+}
+
+function renderCrews() {
+  const canStart = Boolean(state.plans.find((p) => p.id === state.user.plan)?.together);
+  const { crews } = state;
+  const start = $('#crew-start');
+  start.textContent = canStart ? 'Start a crew' : 'Unlock crews';
+  start.onclick = canStart ? openCrewNew : openPlans;
+  start.hidden = !canStart && crews.length > 0;
+  $('#crew-intro').hidden = crews.length > 0;
+  $('#crew-intro').textContent = `Keep questing with the same people: one shared quest a day, a weekly streak and a private photo album.${canStart ? ' Your plan covers everyone you invite.' : ' One paid plan covers the whole crew.'}`;
+  $('#crew-list').replaceChildren(...crews.map((c) => el('li', { class: 'crew-card' },
+    el('div', { class: 'crew-head' },
+      el('strong', { class: 'crew-name', text: c.name }),
+      el('span', { class: 'pill-stat' }, icon('i-flame', 'ico flame'), weeks(c.streak))),
+    el('span', { class: 'g-members' }, ...c.members.map((m) => el('span', { class: 'g-member', text: m.you ? 'You' : m.name }))),
+    el('span', { class: 'crew-note', text: crewNote(c) }),
+    ...c.quests.map((q) => crewQuestRow(c, q)),
+    el('div', { class: 'g-actions' },
+      el('button', { type: 'button', class: 'btn btn-white btn-sm btn3d', text: 'Album and history', onclick: () => openCrew(c) }),
+      c.active && c.members.length < c.max ? el('button', { type: 'button', class: 'btn btn-white btn-sm btn3d', text: 'Invite', onclick: () => showCrewInvite(c) }) : null,
+      c.active ? null : el('button', { type: 'button', class: 'btn btn-lime btn-sm btn3d', text: 'Wake it up', onclick: openPlans })))));
+}
+
+function crewNote(c) {
+  if (!c.active) return 'Paused: nobody in this crew is on a paid plan. Nothing is deleted, and it picks up where it was once someone is.';
+  if (c.members.length < 2) return 'Invite someone to get started. Everyone joins free.';
+  if (c.weekDone) return 'This week is in. Two of you finished a quest together.';
+  return c.streak ? 'Finish a quest together by Sunday to keep the streak.' : 'Finish a quest together to start the streak. Two of you is enough.';
+}
+
+function crewQuestRow(c, q) {
+  const canFinish = q.open && q.mine && !q.mine.done;
+  return el('div', { class: 'group-item' },
+    el('span', { class: 'log-icon', vars: { '--cat': cat(q.quest?.category).color } }, icon(`c-${q.quest?.category ?? 'social'}`)),
+    el('span', { class: 'g-title' },
+      el('span', { text: q.quest?.title ?? 'Retired quest' }),
+      el('span', { class: 'g-sub', text: [q.startedBy && `Picked by ${q.startedBy}`, q.open ? `open until ${fmtDay(q.openUntil)}` : fmtDay(q.day)].filter(Boolean).join(' · ') }),
+      el('span', { class: 'g-members' }, ...q.members.map((m) => el('span', { class: `g-member${m.done ? ' done' : ''}`, text: `${m.you ? 'You' : m.name}${m.done ? ' ✓' : ''}` })))),
+    el('span', { class: 'g-actions' },
+      canFinish ? el('button', { type: 'button', class: 'btn btn-ink btn-sm btn3d', text: 'Mark complete', onclick: (e) => completeGroup(q, e.currentTarget) }) : null,
+      crewPhotoControl(c, q)));
+}
+
+// Photos are private until their owner taps one of these.
+function crewPhotoControl(c, q) {
+  if (!q.mine?.done) return null;
+  const album = crewPath(c, `/album/${encodeURIComponent(q.code)}`);
+  const update = async (method, message) => {
+    try {
+      const next = await api(album, { method });
+      setCrew(next);
+      renderCrews();
+      if ($('#crew').open) renderCrewDialog(next);
+      toast(message);
+    } catch (e) { toast(e.message); }
+  };
+  if (q.mine.photo === 'shared') return el('button', { type: 'button', class: 'btn btn-white btn-sm btn3d', text: 'Remove my photo from album', onclick: () => update('DELETE', 'Taken out of the album. It is still in your quest log.') });
+  if (!c.active) return null;
+  if (q.mine.photo === 'private') return el('button', { type: 'button', class: 'btn btn-white btn-sm btn3d', text: 'Share my photo with the crew', onclick: () => update('PUT', `Shared with ${c.name}`) });
+  if (!q.mine.canAddPhoto) return null;
+  const input = el('input', { type: 'file', accept: PHOTO_TYPES, class: 'sr-only', onchange: async () => {
+    const f = input.files?.[0];
+    if (!f) return;
+    if (f.size > MAX_PHOTO_BYTES) { toast('That photo is over 8 MB. Pick a smaller one.'); return; }
+    try {
+      toast('Uploading photo...');
+      await uploadPhoto(q.quest.id, f);
+    } catch (e) { toast(e.message); return; }
+    await update('PUT', `Shared with ${c.name}`);
+    refreshDashboard().catch(() => {});
+  } });
+  return el('label', { class: 'qc-photo-btn' }, icon('i-spark'), 'Add a photo to the album', input);
+}
+
+async function startCrewQuest(c, q, btn) {
+  btn.disabled = true;
+  try {
+    setCrew(await api(crewPath(c, `/quests/${encodeURIComponent(q.id)}`), { method: 'POST' }));
+    toast(`"${q.title}" is ${c.name}'s quest now`);
+    renderDashboard();
+  } catch (e) {
+    btn.disabled = false;
+    toast(e.message);
+  }
+}
+
+function openCrewNew() {
+  $('#crew-new-form').reset();
+  $('#crew-new-error').textContent = '';
+  $('#crew-new').showModal();
+}
+
+async function submitCrewNew(e) {
+  e.preventDefault();
+  const f = e.target;
+  if (!f.reportValidity()) return;
+  const btn = $('#crew-new-submit');
+  btn.disabled = true;
+  try {
+    const c = await api(me('/crews'), { method: 'POST', body: { name: f.elements.name.value.trim() } });
+    setCrew(c);
+    $('#crew-new').close();
+    renderDashboard();
+    showCrewInvite(c);
+  } catch (err) {
+    $('#crew-new-error').textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function showCrewInvite(c) {
+  $('#invite-note').textContent = `Send this link to the people you want in ${c.name}, up to ${c.max} in all. Joining is free. Anyone with the link can join and see the album, so don't post it in public.`;
+  $('#invite-link').value = c.inviteUrl;
+  $('#invite-share').onclick = () => shareLink(c.inviteUrl, `Join my crew on Questival: ${c.name}`);
+  $('#invite').showModal();
+  $('#invite-link').select();
+}
+
+async function openCrew(c) {
+  try {
+    renderCrewDialog(await api(crewPath(c)));
+    $('#crew').showModal();
+  } catch (e) { toast(e.message); }
+}
+
+// Buttons that can't be undone ask once more on the button itself.
+function sureButton(text, sure, onclick) {
+  return el('button', { type: 'button', class: 'btn btn-white btn-sm btn3d', text, onclick: (e) => {
+    const b = e.currentTarget;
+    if (!b.dataset.armed) { b.dataset.armed = '1'; b.textContent = sure; return; }
+    b.disabled = true;
+    onclick();
+  } });
+}
+
+function renderCrewDialog(c) {
+  $('#crew-title').textContent = c.name;
+  $('#crew-sub').textContent = c.active ? `${weeks(c.streak)} · ${c.members.length} of ${c.max} members` : crewNote(c);
+  const photos = c.quests.flatMap((q) => q.photos.map((p) => ({ ...p, title: q.quest?.title ?? 'Retired quest' })));
+  $('#crew-album').replaceChildren(...(photos.length ? photos.map((p) => el('a', { class: 'album-photo', href: p.full, target: '_blank', rel: 'noopener' },
+    el('img', { src: p.thumb, alt: `${p.you ? 'Your' : `${p.by}'s`} photo of ${p.title}`, loading: 'lazy' }),
+    el('span', { text: p.you ? 'You' : p.by })))
+    : [el('p', { class: 'dialog-note', text: c.active ? 'No photos yet. Finish a crew quest, then add one.' : 'The album opens again when the crew is active.' })]));
+  $('#crew-history').replaceChildren(...(c.quests.length ? c.quests.map((q) => crewQuestRow(c, q))
+    : [el('p', { class: 'dialog-note', text: 'No crew quests yet. Open today\'s quest and pick "Do it with".' })]));
+
+  const act = (path, method, after) => async () => {
+    try { await after(await api(crewPath(c, path), { method })); } catch (e) { toast(e.message); renderCrewDialog(c); }
+  };
+  const reload = async (message) => {
+    const next = await api(crewPath(c));
+    setCrew(next);
+    renderCrews();
+    renderCrewDialog(next);
+    toast(message);
+  };
+  $('#crew-members').replaceChildren(...c.members.map((m) => el('li', { class: 'crew-member' },
+    el('span', { text: `${m.you ? 'You' : m.name}${m.manager ? ' · crew manager' : ''}` }),
+    c.isManager && !m.you ? sureButton('Remove', `Really remove ${m.name}?`, act(`/members/${m.id}`, 'DELETE', () => reload(`${m.name} is out, and the old invite link no longer works`))) : null)));
+  $('#crew-actions').replaceChildren(...[
+    c.isManager ? sureButton('New invite link', 'Old link stops working. Sure?', act('/link', 'POST', () => reload('New invite link made'))) : null,
+    sureButton('Leave crew', 'Leave, and take my photos out?', act('/members/me', 'DELETE', async () => {
+      $('#crew').close();
+      toast(`You left ${c.name}`);
+      await refreshDashboard();
+    })),
+  ].filter(Boolean));
+}
+
+// Opened from a crew's invite link (?crew=CODE).
+async function openCrewJoin(code) {
+  let c;
+  try { c = await api(`/crews/join/${encodeURIComponent(code)}`); } catch (e) { storage.set(PENDING_CREW, null); toast(e.message); return; }
+  $('#join-kicker').textContent = 'JOIN A CREW';
+  $('#join-title').textContent = c.name;
+  $('#join-desc').textContent = 'A crew does quests together, keeps a weekly streak and shares a photo album. Joining is free.';
+  $('#join-chips').replaceChildren();
+  $('#join-who').textContent = `${c.size} of ${c.max} places taken. Your own photos stay private unless you share them.`;
+  $('#join-error').textContent = '';
+  const go = $('#join-go');
+  const cancel = $('#join-cancel');
+  const full = !c.isMember && c.size >= c.max;
+  go.disabled = full;
+  cancel.textContent = 'Not now';
+  cancel.onclick = () => { storage.set(PENDING_CREW, null); $('#join').close(); };
+  if (full) {
+    go.textContent = 'This crew is full';
+    go.onclick = null;
+  } else if (c.isMember) {
+    storage.set(PENDING_CREW, null);
+    go.textContent = 'Open my crew';
+    go.onclick = () => { $('#join').close(); $('#crews').scrollIntoView({ behavior: 'smooth' }); };
+  } else if (!state.user) {
+    storage.set(PENDING_CREW, code);
+    go.textContent = 'Get a free pass to join';
+    go.onclick = () => { $('#join').close(); goQuiz(); };
+    cancel.textContent = 'I have a pass: sign in';
+    cancel.onclick = () => { $('#join').close(); openSignin(); };
+  } else {
+    go.textContent = 'Join the crew';
+    go.onclick = async () => {
+      go.disabled = true;
+      try {
+        await api(`/crews/join/${encodeURIComponent(code)}`, { method: 'POST' });
+        storage.set(PENDING_CREW, null);
+        $('#join').close();
+        toast(`You're in ${c.name}`);
+        await openDashboard();
+        $('#crews').scrollIntoView({ behavior: 'smooth' });
+      } catch (e) {
+        go.disabled = false;
+        $('#join-error').textContent = e.message;
+      }
+    };
+  }
+  $('#join').showModal();
 }
 
 function dieArt() {
@@ -1356,6 +1595,9 @@ function wire() {
   $('#delete-form').addEventListener('submit', submitDelete);
   $('#delete-confirm').addEventListener('input', (e) => { $('#delete-submit').disabled = e.target.value.trim().toUpperCase() !== 'DELETE'; });
   $('#delete-cancel').addEventListener('click', () => $('#delete-account').close());
+  $('#crew-new-form').addEventListener('submit', submitCrewNew);
+  $('#crew-new-cancel').addEventListener('click', () => $('#crew-new').close());
+  $('#crew-close').addEventListener('click', () => $('#crew').close());
   $('#invite-close').addEventListener('click', () => $('#invite').close());
   $('#quiz-exit').addEventListener('click', () => (state.user ? openDashboard() : show('home')));
   $('#quiz-submit').addEventListener('click', submitQuiz);
@@ -1393,12 +1635,13 @@ async function init() {
   renderHero();
 
   // Links from emails and invites, and returns from Stripe: ?login=TOKEN,
-  // ?confirm=TOKEN (a new email), ?join=CODE, ?billing=success. Strip them from
+  // ?confirm=TOKEN (a new email), ?join=CODE, ?crew=CODE, ?billing=success. Strip them from
   // the address bar right away so they don't end up in history or shares.
   const params = new URLSearchParams(location.search);
   const login = params.get('login');
   const confirm = params.get('confirm');
   const join = params.get('join');
+  const crew = params.get('crew');
   const billing = params.get('billing');
   if (location.search) history.replaceState(null, '', location.pathname + location.hash);
 
@@ -1421,6 +1664,7 @@ async function init() {
   else show('home');
   if (confirmed) toast(confirmed);
   if (join) openJoin(join);
+  else if (crew) openCrewJoin(crew);
   else resumePendingJoin();
   if (billing) await afterBilling(billing);
 }
