@@ -4,6 +4,7 @@ import { ADDONS, DELIVERY, FEEDBACK_REASONS, TRAITS } from '../engine/recommend.
 import multipart from '@fastify/multipart';
 import { EmailTakenError } from '../store/db.js';
 import { MAX_UPLOAD_BYTES, PhotoError } from '../store/photos.js';
+import unsubscribe from './unsubscribe.js';
 
 // JSON schemas: Fastify compiles these into fast validators and serialisers.
 const preferences = {
@@ -153,6 +154,11 @@ export default async function api(app, { service, secureCookies = false, cronSec
     return user;
   });
 
+  app.post('/auth/email', {
+    schema: { body: { type: 'object', required: ['token'], additionalProperties: false, properties: { token: { type: 'string', minLength: 20, maxLength: 100 } } } },
+    config: { rateLimit: { max: 20, timeWindow: '15 minutes' } },
+  }, async (req) => service.confirmEmailChange(req.body.token));
+
   // 204 when signed out, so a visitor's first page load isn't an error.
   app.get('/auth/me', async (req, reply) => {
     if (!(await authenticate(req))) return reply.code(204).send();
@@ -167,6 +173,27 @@ export default async function api(app, { service, secureCookies = false, cronSec
 
   // ---------- the signed-in user ----------
   app.get('/users/:id', { schema: { params: userIdParams }, preHandler: self }, async (req) => service.getUser(req.params.id));
+
+  // Deletes the account and everything in it. There is no undo.
+  app.delete('/users/:id', { schema: { params: userIdParams }, preHandler: self }, async (req, reply) => {
+    await service.deleteAccount(req.params.id);
+    reply.header('set-cookie', cookie('', 0));
+    return { ok: true };
+  });
+
+  // Add or change the email. Nothing changes until the emailed link is opened.
+  app.post('/users/:id/email', {
+    preHandler: self,
+    schema: {
+      params: userIdParams,
+      body: { type: 'object', required: ['email'], additionalProperties: false, properties: { email: { type: 'string', format: 'email', maxLength: 200 } } },
+    },
+    config: { rateLimit: { max: 10, timeWindow: '15 minutes' } },
+  }, async (req) => {
+    await service.requestEmailChange(req.params.id, req.body.email);
+    // Same answer whether or not the address already has an account.
+    return { ok: true };
+  });
 
   app.put('/users/:id/preferences', { schema: { params: userIdParams, body: preferences }, preHandler: self },
     async (req) => service.updatePreferences(req.params.id, req.body));
@@ -314,6 +341,8 @@ export default async function api(app, { service, secureCookies = false, cronSec
     if (!cronSecret || given.length !== expected.length || !timingSafeEqual(given, expected)) return reply.code(404).send({ error: 'Not found' });
     return service.runNudges();
   });
+
+  await app.register(unsubscribe, { service });
 
   // ---------- photos ----------
   // One file per request, nothing else in the form.

@@ -66,7 +66,7 @@ npm test
 
 Without `RESEND_API_KEY`, sign-in and reminder emails are printed to the server console in development, so you can open the sign-in link from there.
 
-CI (`.github/workflows/test.yml`) runs the suite twice: in memory, and against Postgres and Redis. To do the second locally, set `DATABASE_URL` and `REDIS_URL` before `npm test`.
+CI (`.github/workflows/test.yml`) runs the suite twice: in memory, and against Postgres and Redis. To do the second locally, set `DATABASE_URL` and `REDIS_URL` before `npm test`. Test files run one at a time, because each app start runs the schema migration, and its table locks can deadlock with another file's queries on a shared database.
 
 ### Production-like stack
 
@@ -98,7 +98,7 @@ One-time setup:
    For email (sign-in links and reminders) add `RESEND_API_KEY` and `MAIL_FROM` (a sender on a domain verified in Resend; the free plan sends 100 a day). For push reminders run `npx web-push generate-vapid-keys` and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` (`mailto:you@…`). Both are optional: without them the matching options are hidden or noted in Settings.
 4. **Site:** GitHub repository secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `API_ORIGIN` (the Render URL), `EDGE_SECRET` and `CRON_SECRET`, then run **Actions → Deploy to Cloudflare**. Or from your machine: `cd cloudflare && npm install && npx wrangler secret put API_ORIGIN && npx wrangler secret put EDGE_SECRET && npx wrangler deploy`.
 
-The Worker has an hourly cron trigger (`wrangler.jsonc`). It wakes the API and calls `POST /api/cron/nudge` with `CRON_SECRET`, which sends each opted-in user one reminder a day, in the first hours after the time they picked. The Worker refuses `/api/cron/*` from browsers.
+The Worker has an hourly cron trigger (`wrangler.jsonc`). It wakes the API and calls `POST /api/cron/nudge` with `CRON_SECRET`, which sends each opted-in user one reminder a day, in the first hours after the time they picked. The Worker refuses `/api/cron/*` from browsers. The response counts deliveries: `{ checked, sent, failed }`.
 
 Render deploys are manual (`autoDeploy: false`): Render dashboard → questival-api → Manual Deploy.
 
@@ -128,6 +128,9 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | GET | `/api/auth/me` | The signed-in user, or 204 |
 | POST | `/api/auth/logout` | End the session |
 | GET | `/api/users/:id` | Profile, XP, streak, freezes, this week's progress |
+| DELETE | `/api/users/:id` | Delete the account, its data and photos. No undo |
+| POST | `/api/users/:id/email` | Add or change the email `{ email }`: sends a confirmation link. Same answer whether or not the address has an account |
+| POST | `/api/auth/email` | Confirm the new email with the link's token `{ token }` |
 | PUT | `/api/users/:id/settings` | `{ weeklyGoal?, nudge?: { email, push, hour }, location?: { lat, lon } \| null }` |
 | PUT | `/api/users/:id/quests/:questId/feedback` | `{ vote: 1 \| -1 \| 0, reasons? }` |
 | POST | `/api/users/:id/quests/:questId/group` | Start a group quest (Legend), returns the invite link |
@@ -135,6 +138,8 @@ The script fails (exit 1) on fewer than 1,000 req/s, any errors, or p99 over 200
 | GET | `/api/groups/:code` | Invite preview; members see who's in |
 | POST | `/api/groups/:code/join`, `/api/groups/:code/complete` | Join, complete (`{ note? }`) |
 | POST, DELETE | `/api/users/:id/push` | Save or remove a web push subscription |
+| GET | `/api/unsubscribe?token=` | Page that asks before turning off reminder emails. Changes nothing |
+| POST | `/api/unsubscribe?token=` | Turn off reminder emails. No session needed, the token is signed |
 | POST | `/api/cron/nudge` | Send due reminders. Needs `x-cron-secret` |
 | PUT | `/api/users/:id/preferences` | Update preferences (re-picks today's quests) |
 | PUT | `/api/users/:id/plan` | Change plan. With payments on, only back to free, and only without a subscription |
@@ -181,7 +186,7 @@ A photo can be added when a quest is completed, or later the same day. `server/s
 - The EXIF orientation is applied first, so portrait photos stay upright.
 - Limits: 8 MB per upload, 40 megapixels after decoding (against decompression bombs), 30 uploads an hour per IP.
 - Photos are stored as `PHOTO_DIR/<userId>/<photoId>-full.webp`. Ids are UUIDs and are checked again before any path is built.
-- Storage is local disk by default (`PHOTO_DIR`, default `server/data/photos`; a Docker volume in compose). Set `PHOTO_S3_BUCKET`, `PHOTO_S3_ENDPOINT`, `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` to use S3-compatible storage (Cloudflare R2, AWS S3, MinIO) instead. Needed for more than one host, or any host whose disk is wiped on restart.
+- Storage is local disk by default (`PHOTO_DIR`, default `server/data/photos`; a Docker volume in compose). Set `PHOTO_S3_BUCKET`, `PHOTO_S3_ENDPOINT`, `PHOTO_S3_ACCESS_KEY_ID` and `PHOTO_S3_SECRET_ACCESS_KEY` to use S3-compatible storage (Cloudflare R2, AWS S3, MinIO) instead. Needed for more than one host, or any host whose disk is wiped on restart. The credentials must be allowed to read, write, delete and list objects; an R2 "Object Read & Write" token is.
 - iPhones: the file picker doesn't ask for HEIC, so iOS Safari converts photos to JPEG before upload. The prebuilt sharp can't decode HEIC itself.
 - Only the signed-in owner can fetch a photo.
 
@@ -196,7 +201,27 @@ A photo can be added when a quest is completed, or later the same day. `server/s
 
 Signing up starts a session. Later, `POST /api/auth/link` emails a link to `APP_URL/?login=<token>`; the page posts the token to `/api/auth/verify`. Tokens are 256-bit random, single use, expire after 20 minutes, and only their SHA-256 hash is stored. Sessions last 60 days in an `HttpOnly`, `SameSite=Lax` cookie scoped to `/api` (`Secure` in production); the database again stores only the hash. Link requests are limited per IP and to 5 an hour per email.
 
-Accounts made before sign-in existed were identified by an id in the browser. Those with an email sign in with a link; those without one can't be recovered.
+Accounts made before sign-in existed were identified by an id in the browser. Those with an email sign in with a link; those without one can't be recovered. An account with no email that is still signed in somewhere can add one in Settings.
+
+### Changing or adding an email
+
+`POST /api/users/:id/email` sends a link (`APP_URL/?confirm=<token>`) to the new address, and the account switches only when it is opened. The link works once, expires after 60 minutes, and is replaced if the user asks again. It can be opened on a device that isn't signed in, and doesn't sign that device in. If the address already has an account, its owner gets an email saying so and the requester sees the same answer as always. Requests are limited per IP, to 5 an hour per account and 5 an hour per new address. After a switch, unused sign-in links stop working and the old address gets a notice.
+
+### Deleting an account
+
+Settings → Delete account, or `DELETE /api/users/:id`. It cancels the Stripe subscription at once (no refund) and deletes the Stripe customer, removes the photos (everything under the user's folder, on disk or in S3/R2), then the user row. Completions, daily lists, sessions, sign-in and email links, feedback, group memberships and push subscriptions cascade. If Stripe or photo storage is down the account stays, so the user can try again. Cached copies are cleared and a marker in the cache makes every request with an old cookie fail from that moment.
+
+Group quests the user started stay for the other members, with no owner: invites then say "A friend". A group with nobody else in it is deleted.
+
+## Reminders
+
+Each opted-in user gets one reminder a day, by email, push or both, within 4 hours after the time they picked.
+
+- **Retries**: email and each push device are sent separately, so one failing doesn't stop the others. What went out is saved in `users.nudge_sent`. If anything failed, the next hourly run in the 4-hour window retries only that. The email also carries a Resend idempotency key per user and day, so a send that timed out but did arrive isn't repeated.
+- **Resend's test sender** (`onboarding@resend.dev`, used when `MAIL_FROM` is not set) delivers only to the Resend account owner. Resend refuses every other address, which shows up as `failed`. Set `MAIL_FROM` to a sender on a verified domain.
+- **Unsubscribe**: every reminder email has an unsubscribe link and the `List-Unsubscribe` and `List-Unsubscribe-Post` headers, so mail apps can show their own button (RFC 8058). Opening the link only shows a confirm page, because mail scanners open links. The button, or the mail app, sends the POST. It turns off `nudge.email` and nothing else.
+- The link's token is the user id plus an HMAC keyed with `CRON_SECRET`. It doesn't expire, but changing `CRON_SECRET` breaks the links in emails already sent.
+- On Render's free plan a one-click POST can arrive while the API is asleep. Waking takes about a minute, and a mail app may give up before that.
 
 ## Payments
 
@@ -237,7 +262,6 @@ Each card explains why it was picked, for example "You're into food" or "Fits yo
 
 ## Roadmap / known gaps
 
-- **Account**: changing email and deleting an account aren't built yet.
 - **Payments**: a refund or dispute in Stripe doesn't end the subscription; cancel it there too. The Quest Post add-on isn't charged.
-- **Reminders**: one hourly pass over all opted-in users; batch it or move it to a queue past a few thousand. Emails need a one-click unsubscribe link (today: Settings).
+- **Reminders**: one hourly pass over all opted-in users; batch it or move it to a queue past a few thousand.
 - **Catalogue**: move quests to Postgres with an admin UI.

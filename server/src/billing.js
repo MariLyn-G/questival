@@ -48,11 +48,32 @@ export function createBilling(env = process.env, { stripe, log = console } = {})
   const api = stripe ?? new Stripe(env.STRIPE_SECRET_KEY, { maxNetworkRetries: 2, timeout: 10_000 });
 
   const planOf = (sub) => sub.items.data.map((i) => planOfPrice.get(i.price.id)).find(Boolean) ?? null;
-  const subscriptions = async (customer) => (await api.subscriptions.list({ customer, status: 'all', limit: 100 })).data;
+  /** All subscriptions of a customer; none if the customer was deleted in Stripe. */
+  async function subscriptions(customer) {
+    try {
+      return (await api.subscriptions.list({ customer, status: 'all', limit: 100 })).data;
+    } catch (e) {
+      if (e.code === 'resource_missing') return [];
+      throw e;
+    }
+  }
   const cancelsAt = (sub) => {
     const at = sub.cancel_at ?? (sub.cancel_at_period_end ? sub.items.data[0]?.current_period_end : null);
     return at ? new Date(at * 1000).toISOString() : null;
   };
+
+  /** Close checkouts left open in other tabs, so they can't be paid any more. */
+  async function expireCheckouts(customer) {
+    const open = await api.checkout.sessions.list({ customer, status: 'open', limit: 100 });
+    for (const s of open.data) {
+      try {
+        await api.checkout.sessions.expire(s.id);
+      } catch (e) {
+        // It was paid or expired meanwhile; the subscriptions show which.
+        if (e.type !== 'StripeInvalidRequestError') throw e;
+      }
+    }
+  }
 
   /** The user's Stripe customer id, creating the customer if there is none. */
   async function ensureCustomer(user) {
@@ -101,17 +122,8 @@ export function createBilling(env = process.env, { stripe, log = console } = {})
      * subscription, the portal to change an existing one.
      */
     async buyUrl(customer, { userId, plan, successUrl, cancelUrl, portalUrl }) {
-      // Close checkouts left open in other tabs before looking for a
-      // subscription, so one can't be paid after this check.
-      const open = await api.checkout.sessions.list({ customer, status: 'open', limit: 100 });
-      for (const s of open.data) {
-        try {
-          await api.checkout.sessions.expire(s.id);
-        } catch (e) {
-          // It was paid or expired meanwhile; the list below shows which.
-          if (e.type !== 'StripeInvalidRequestError') throw e;
-        }
-      }
+      // Before looking for a subscription, so none can start after the check.
+      await expireCheckouts(customer);
       const current = (await subscriptions(customer)).find((s) => !ENDED.has(s.status));
       if (current) {
         const item = current.items.data[0];
@@ -137,6 +149,24 @@ export function createBilling(env = process.env, { stripe, log = console } = {})
     async manageUrl(customer, { cancel = false, returnUrl }) {
       const sub = cancel ? (await subscriptions(customer)).find((s) => !ENDED.has(s.status) && !cancelsAt(s)) : null;
       return portal(customer, returnUrl, sub ? { type: 'subscription_cancel', subscription_cancel: { subscription: sub.id } } : null);
+    },
+
+    async updateEmail(customer, email) {
+      await api.customers.update(customer, { email });
+    },
+
+    /**
+     * For a deleted account: end every subscription now, without a refund,
+     * then delete the customer. Stripe keeps the past invoices.
+     */
+    async removeCustomer(customer) {
+      try {
+        await expireCheckouts(customer);
+        for (const s of await subscriptions(customer)) if (!ENDED.has(s.status)) await api.subscriptions.cancel(s.id);
+        await api.customers.del(customer);
+      } catch (e) {
+        if (e.code !== 'resource_missing') throw e; // already gone, e.g. on a second try
+      }
     },
 
     /** What the customer is entitled to right now, asked from Stripe. */

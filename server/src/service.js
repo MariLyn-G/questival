@@ -1,11 +1,12 @@
 // Business logic. Routes stay thin; the hot paths here are read-through
 // cached so a typical request costs one Redis GET and some arithmetic.
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { QUEST_BY_ID } from './data/quests.js';
 import { processPhoto } from './store/photos.js';
 import { buttonEmail } from './notify.js';
 import { BILLING_EVENTS } from './billing.js';
+import { EmailTakenError } from './store/db.js';
 import {
   FEEDBACK_REASONS, PLANS, addDays, buildTaste, currentStreak, dailyCapacity, dayDiff, isValidTimeZone, nextDayStart,
   normalisePreferences, recommend, seasonContext, todayKey, weekStart,
@@ -19,6 +20,8 @@ export const TIME_ZONE_CHANGE_DAYS = 7;
 export const SESSION_DAYS = 60;
 export const LOGIN_LINK_MINUTES = 20;
 const LINKS_PER_EMAIL_PER_HOUR = 5;
+export const EMAIL_LINK_MINUTES = 60;
+const EMAIL_CHANGES_PER_HOUR = 5; // per account and per new address
 // Group quests: up to this many people, open to join and complete for a
 // couple of days after the quest's day, with a little bonus XP.
 export const GROUP_MAX = 8;
@@ -47,11 +50,16 @@ export function createService({
   weather = null, // (lat, lon, day) -> description or null
   billing = null, // Stripe (billing.js); null means demo mode, where plans are free to change
   appUrl = 'http://localhost:3000',
+  unsubscribeSecret = null, // signs unsubscribe links; reminder emails need it
   log = console,
 }) {
   const userKey = (id) => `user:${id}`;
   const dailyKey = (id, day) => `daily:${id}:${day}`;
   const sessionKey = (hash) => `sess:${hash}`;
+  // Set while and after an account is deleted. Checked on every signed-in
+  // request, so a request that was already running can't put the session back
+  // in the cache and revive it. Outlives anything such a request could cache.
+  const goneKey = (id) => `gone:${id}`;
   const planOf = (user) => PLANS[user.plan] ?? PLANS.free;
   const dayOf = (user) => todayKey(now(), user.timeZone);
   const link = (params) => `${appUrl.replace(/\/$/, '')}/?${new URLSearchParams(params)}`;
@@ -61,7 +69,7 @@ export function createService({
   async function present(user) {
     const today = dayOf(user);
     const start = weekStart(today);
-    const { lastNudgeDay, stripeCustomerId, billingStatus, billingCancelsAt, ...rest } = user;
+    const { lastNudgeDay, nudgeSent, stripeCustomerId, billingStatus, billingCancelsAt, ...rest } = user;
     return {
       ...rest,
       ...(billing ? { billing: billingStatus ? { status: billingStatus, cancelsAt: billingCancelsAt } : null } : {}),
@@ -189,30 +197,74 @@ export function createService({
     };
   }
 
+  // The link in reminder emails: the user id plus an HMAC of it, so it works
+  // without signing in and can't be made for someone else. It doesn't expire,
+  // and all it can do is turn off that user's reminder emails.
+  const unsubscribeMac = (userId) => createHmac('sha256', unsubscribeSecret).update(`unsubscribe-email:${userId}`).digest('base64url');
+  const unsubscribeToken = (userId) => `${userId}.${unsubscribeMac(userId)}`;
+
+  /** The user id an unsubscribe token was made for, or null. */
+  function readUnsubscribeToken(token) {
+    const [, userId, mac] = /^([0-9a-f-]{36})\.([\w-]{43})$/.exec(String(token ?? '')) ?? [];
+    if (!userId || !unsubscribeSecret) return null;
+    return timingSafeEqual(Buffer.from(mac), Buffer.from(unsubscribeMac(userId))) ? userId : null;
+  }
+
+  async function sendNudgeEmail(user, day, quest) {
+    const url = link({ from: 'nudge' });
+    const stop = `${appUrl.replace(/\/$/, '')}/api/unsubscribe?${new URLSearchParams({ token: unsubscribeToken(user.id) })}`;
+    const why = 'You get this because you turned on daily reminders.';
+    return mailer.send({
+      to: user.email,
+      subject: `Today's quest: ${quest.title}`,
+      text: `${quest.title}\n\n${quest.description}\n\nOpen it: ${url}\n\n${why} Unsubscribe from reminder emails: ${stop}`,
+      html: buttonEmail({ heading: quest.title, body: quest.description, button: 'Open my quest', url, footer: why, footerLink: { text: 'Unsubscribe', url: stop } }),
+      // RFC 8058: mail apps show their own unsubscribe button and POST to the link.
+      headers: { 'List-Unsubscribe': `<${stop}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' },
+      idempotencyKey: `nudge/${user.id}/${day}`,
+    });
+  }
+
+  // Sends today's reminder by email and to each push device. One failing
+  // doesn't stop the others. Each success is saved at once in `nudgeSent`, so
+  // the next hourly run retries only what failed.
   async function sendNudge(user, day) {
+    const result = { sent: 0, failed: 0 };
     const daily = await getDaily(user, day);
     const open = daily.quests.find((q) => !daily.completed.includes(q.id));
-    if (!open) return 0;
+    if (!open) return result;
     const quest = QUEST_BY_ID.get(open.id);
-    const url = link({ from: 'nudge' });
-    let sent = 0;
-    if (user.nudge?.email && user.email) {
-      const ok = await mailer.send({
-        to: user.email,
-        subject: `Today's quest: ${quest.title}`,
-        text: `${quest.title}\n\n${quest.description}\n\nOpen it: ${url}\n\nYou get this because you turned on daily reminders. Turn them off in Settings.`,
-        html: buttonEmail({ heading: quest.title, body: quest.description, button: 'Open my quest', url, footer: 'You get this because you turned on daily reminders. Turn them off in Settings.' }),
-      });
-      if (ok) sent++;
+    const done = user.nudgeSent?.day === day ? user.nudgeSent : { day, email: false, push: [] };
+    const attempt = async (deliver, markDone) => {
+      let ok;
+      try {
+        ok = await deliver();
+      } catch (e) {
+        result.failed++;
+        log.error?.(e);
+        return;
+      }
+      if (!ok) return;
+      result.sent++;
+      markDone();
+      await db.updateUser(user.id, { nudgeSent: done });
+    };
+
+    if (user.nudge?.email && user.email && !done.email) {
+      await attempt(() => sendNudgeEmail(user, day, quest), () => { done.email = true; });
     }
     if (user.nudge?.push) {
       for (const sub of await db.listPushSubscriptions(user.id)) {
-        const r = await pusher.send(sub, { title: 'Your quest is ready', body: quest.title, url: '/?from=nudge' });
-        if (r === 'gone') await db.deletePushSubscription(sub.endpoint);
-        if (r === 'sent') sent++;
+        const device = hashToken(sub.endpoint);
+        if (done.push.includes(device)) continue;
+        await attempt(async () => {
+          const r = await pusher.send(sub, { title: 'Your quest is ready', body: quest.title, url: '/?from=nudge' });
+          if (r === 'gone') await db.deletePushSubscription(sub.endpoint);
+          return r === 'sent';
+        }, () => done.push.push(device));
       }
     }
-    return sent;
+    return result;
   }
 
   // The database holds the daily list; the cache holds a copy. Losing the
@@ -251,8 +303,9 @@ export function createService({
     try {
       return await fn();
     } catch (e) {
+      if (e instanceof HttpError) throw e;
       log.error?.(e);
-      throw Object.assign(new HttpError(502, 'The payment service didn\'t answer. Try again in a moment.'), { expose: true });
+      throw new HttpError(502, 'The payment service didn\'t answer. Try again in a moment.');
     }
   }
 
@@ -327,18 +380,135 @@ export function createService({
     async sessionUser(token) {
       if (!token) return null;
       const hash = hashToken(token);
-      const cached = await cache.get(sessionKey(hash));
-      if (cached) return cached;
-      const s = await db.getSession(hash);
-      if (!s || s.expiresAt <= now().toISOString()) return null;
-      await cache.set(sessionKey(hash), s.userId, USER_TTL);
-      return s.userId;
+      let userId = await cache.get(sessionKey(hash));
+      if (!userId) {
+        const s = await db.getSession(hash);
+        if (!s || s.expiresAt <= now().toISOString()) return null;
+        userId = s.userId;
+        await cache.set(sessionKey(hash), userId, USER_TTL);
+      }
+      return (await cache.get(goneKey(userId))) ? null : userId;
     },
 
     async logout(token) {
       if (!token) return;
       const hash = hashToken(token);
       await Promise.all([db.deleteSession(hash), cache.del(sessionKey(hash))]);
+    },
+
+    // ---------- account ----------
+    /**
+     * Emails a confirmation link to a new address. The account keeps its
+     * current one until the link is opened. An address that already has an
+     * account gets a different email but the caller gets the same answer.
+     */
+    async requestEmailChange(id, rawEmail) {
+      const user = await loadUser(id);
+      const email = normEmail(rawEmail);
+      if (email === user.email) throw new HttpError(400, 'That is already your email');
+      for (const key of [`mailchange:${id}`, `mailconfirm:${hashToken(email)}`]) {
+        if ((await cache.incr(key, 3600)) > EMAIL_CHANGES_PER_HOUR) throw new HttpError(429, 'Too many tries. Wait an hour and try again.');
+      }
+      const token = newToken();
+      // Saved even when the address is taken, so both cases do the same work.
+      await db.saveEmailToken(hashToken(token), id, email, new Date(now().getTime() + EMAIL_LINK_MINUTES * 60_000).toISOString());
+      const taken = await db.getUserByEmail(email);
+      // These go to an address nobody has confirmed, so they must not repeat
+      // anything the requester typed (such as their name): that would let
+      // them write to strangers through us.
+      const url = taken ? link({}) : link({ confirm: token });
+      const mail = taken
+        ? {
+          subject: 'You already have a Questival account',
+          heading: 'You already have an account',
+          body: 'Someone asked to use this address for another Questival account. It already belongs to yours, so nothing changed. To sign in, ask for a sign-in link on the site.',
+          button: 'Open Questival',
+        }
+        : {
+          subject: 'Confirm your email for Questival',
+          heading: 'Confirm your email',
+          body: `Open this link to use this address to sign in to Questival. It works once and expires in ${EMAIL_LINK_MINUTES} minutes.`,
+          button: 'Confirm this email',
+        };
+      const footer = 'If you didn\'t ask for this, ignore this email.';
+      let sent = false;
+      try {
+        sent = await mailer.send({
+          to: email, subject: mail.subject, text: `${mail.body}\n${url}\n\n${footer}`, html: buttonEmail({ ...mail, url, footer }),
+        });
+      } catch (e) {
+        log.error?.(e);
+      }
+      if (!sent) throw new HttpError(503, 'The email could not be sent. Try again later.');
+    },
+
+    /**
+     * Opened from the email, maybe on another device, so it doesn't need a
+     * session and doesn't start one.
+     */
+    async confirmEmailChange(token) {
+      let result;
+      try {
+        result = await db.confirmEmail(hashToken(token), now());
+      } catch (e) {
+        // Only someone who can read mail for this address gets here.
+        if (e instanceof EmailTakenError) throw new HttpError(409, 'That email already has its own Questival account. Sign in with it instead.');
+        throw e;
+      }
+      if (!result) throw new HttpError(400, 'That link has expired or was already used. Ask for a new one in Settings.');
+      const { user, previous } = result;
+      await writeUser(user);
+      if (billing && user.stripeCustomerId) {
+        // Receipts go to this address. Not worth failing the change over.
+        try { await billing.updateEmail(user.stripeCustomerId, user.email); } catch (e) { log.error?.(e); }
+      }
+      if (previous && previous !== user.email) {
+        const body = 'The email on your Questival account was changed, and this address no longer signs in to it. If that wasn\'t you, someone else has access to your account.';
+        try {
+          await mailer.send({ to: previous, subject: 'Your Questival email was changed', text: body, html: buttonEmail({ heading: 'Your email was changed', body, button: 'Open Questival', url: link({}) }) });
+        } catch (e) {
+          log.error?.(e);
+        }
+      }
+      return { email: user.email };
+    },
+
+    /**
+     * Deletes the account for good: the Stripe subscription, photos, then the
+     * user with everything that hangs off it, then cached copies. Stripe and
+     * photos go first because without the account there would be no way to
+     * retry them, and a subscription left behind keeps charging.
+     */
+    async deleteAccount(id) {
+      const { stripeCustomerId, billingStatus } = (await db.getUser(id)) ?? {};
+      if (stripeCustomerId && (billing || billingStatus)) {
+        try {
+          if (!billing) throw new Error(`User ${id} has a subscription but the STRIPE_* variables are not set`);
+          await billing.removeCustomer(stripeCustomerId);
+        } catch (e) {
+          log.error?.(e);
+          throw new HttpError(503, 'Your subscription could not be cancelled, so your account is still here. Try again in a few minutes.');
+        }
+      }
+      try {
+        await photos?.removeAll(id);
+      } catch (e) {
+        log.error?.(e);
+        throw new HttpError(503, 'Your photos could not be deleted, so your account is still here. Try again in a few minutes.');
+      }
+      await cache.set(goneKey(id), true, 2 * USER_TTL);
+      let removed;
+      try {
+        removed = await db.deleteUser(id);
+      } catch (e) {
+        await cache.del(goneKey(id));
+        throw e;
+      }
+      if (removed) {
+        await cache.del(userKey(id), ...removed.sessions.map(sessionKey), ...removed.days.map((day) => dailyKey(id, day)));
+      }
+      // A photo that was uploading during the first pass.
+      try { await photos?.removeAll(id); } catch (e) { log.error?.(e); }
     },
 
     async getUser(id) {
@@ -411,7 +581,11 @@ export function createService({
       return askStripe(async () => {
         const customer = await billing.ensureCustomer(user);
         // Saved before anyone can pay, so the webhook always finds the user.
-        if (customer !== user.stripeCustomerId) await writeUser(await db.updateUser(id, { stripeCustomerId: customer }));
+        if (customer !== user.stripeCustomerId) {
+          const saved = await db.updateUser(id, { stripeCustomerId: customer });
+          if (!saved) throw new HttpError(404, 'User not found'); // deleted meanwhile
+          await writeUser(saved);
+        }
         return {
           url: await billing.buyUrl(customer, {
             userId: id, plan, successUrl: link({ billing: 'success' }), cancelUrl: link({ billing: 'cancelled' }), portalUrl: link({ billing: 'portal' }),
@@ -627,20 +801,44 @@ export function createService({
       return { ok: true };
     },
 
-    /** Run by the hourly cron. Sends each opted-in user one reminder a day. */
+    /** Whether an unsubscribe link is genuine. Changes nothing. */
+    checkUnsubscribeToken: (token) => readUnsubscribeToken(token) !== null,
+
+    /** Turns off reminder emails for the link's user. Push stays as it is. False for a bad link. */
+    async unsubscribeEmail(token) {
+      const userId = readUnsubscribeToken(token);
+      const user = userId && await db.disableEmailNudge(userId);
+      if (!user) return false;
+      await writeUser(user);
+      return true;
+    },
+
+    /**
+     * Run by the hourly cron. Sends each opted-in user one reminder a day.
+     * `sent` and `failed` count deliveries: an email or one push device each.
+     */
     async runNudges() {
       const stats = { checked: 0, sent: 0, failed: 0 };
-      for (const user of await db.listUsersWithNudges()) {
+      const due = (user) => {
+        if (user.lastNudgeDay === dayOf(user)) return false;
+        const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: user.timeZone, hour: 'numeric', hourCycle: 'h23' }).format(now()));
+        const from = user.nudge?.hour ?? 8;
+        return hour >= from && hour < from + NUDGE_WINDOW_HOURS;
+      };
+      for (const listed of await db.listUsersWithNudges()) {
         stats.checked++;
         try {
+          if (!due(listed)) continue;
+          // The list can be minutes old by now. Read the user again, so someone
+          // who just unsubscribed gets nothing.
+          const user = await db.getUser(listed.id);
+          if (!user || !due(user)) continue;
           const day = dayOf(user);
-          if (user.lastNudgeDay === day) continue;
-          const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: user.timeZone, hour: 'numeric', hourCycle: 'h23' }).format(now()));
-          const from = user.nudge?.hour ?? 8;
-          if (hour < from || hour >= from + NUDGE_WINDOW_HOURS) continue;
-          const sent = await sendNudge(user, day);
-          await writeUser(await db.updateUser(user.id, { lastNudgeDay: day }));
+          const { sent, failed } = await sendNudge(user, day);
           stats.sent += sent;
+          stats.failed += failed;
+          // With a failure the day stays open, and the next run tries again.
+          if (!failed) await writeUser(await db.updateUser(user.id, { lastNudgeDay: day }));
         } catch (e) {
           stats.failed++;
           log.error?.(e);

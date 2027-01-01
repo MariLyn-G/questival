@@ -2,7 +2,7 @@
 // Stripe API. Signatures are made and checked by the real Stripe library.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Stripe from 'stripe';
 import { buildApp } from '../src/app.js';
 import { createBilling } from '../src/billing.js';
@@ -30,6 +30,8 @@ function fakeStripe() {
     customers: {
       async create(p) { up(); const c = { id: `cus_${randomUUID().slice(0, 8)}`, ...p }; s.customers.set(c.id, c); return c; },
       async retrieve(id) { up(); if (!s.customers.has(id)) throw stripeError('StripeInvalidRequestError', 'resource_missing'); return s.customers.get(id); },
+      async update(id, p) { up(); return Object.assign(s.customers.get(id), p); },
+      async del(id) { up(); if (!s.customers.delete(id)) throw stripeError('StripeInvalidRequestError', 'resource_missing'); return { id, deleted: true }; },
     },
     subscriptions: {
       async list({ customer }) {
@@ -38,6 +40,7 @@ function fakeStripe() {
         await s.beforeList?.();
         return { data };
       },
+      async cancel(id) { up(); return Object.assign(s.subs.find((x) => x.id === id), { status: 'canceled' }); },
     },
     checkout: { sessions: {
       async create(p) { up(); const x = { id: `cs_${s.sessions.length}`, status: 'open', url: `https://checkout.test/${s.sessions.length}`, ...p }; s.sessions.push(x); return x; },
@@ -332,6 +335,52 @@ test('a customer missing in Stripe is created again', async (t) => {
   stripe.customers.clear();
   assert.equal((await call('POST', `/api/users/${id}/billing/checkout`, { plan: 'legend' })).status, 200);
   assert.notEqual((await db.getUser(id)).stripeCustomerId, customer);
+});
+
+test('deleting an account ends its subscription and open checkouts first', async (t) => {
+  const { call, stripe, subscriber, shopper, send, db } = await setup(t);
+  const u = await subscriber();
+  u.sub.status = 'past_due'; // still collecting
+  stripe.down = true;
+  const failed = await call('DELETE', `/api/users/${u.id}`);
+  assert.equal(failed.status, 503);
+  assert.match(failed.body.error, /subscription could not be cancelled/);
+  assert.ok(await db.getUser(u.id), 'the account stays');
+  stripe.down = false;
+  assert.equal((await call('DELETE', `/api/users/${u.id}`)).status, 200);
+  assert.equal(await db.getUser(u.id), null);
+  assert.equal(u.sub.status, 'canceled');
+  assert.ok(!stripe.customers.has(u.customer));
+  assert.equal((await send('customer.subscription.deleted', u.customer)).status, 200, 'the event that follows is harmless');
+
+  const visitor = await shopper();
+  assert.equal((await call('DELETE', `/api/users/${visitor.id}`)).status, 200);
+  assert.equal(stripe.sessions.find((x) => x.customer === visitor.customer).status, 'expired');
+});
+
+test('without keys, an account with a subscription is not deleted', async (t) => {
+  const { call, signUp, db } = await setup(t, { env: {} });
+  const { id } = await signUp();
+  await db.updateUser(id, { stripeCustomerId: `cus_${randomUUID().slice(0, 8)}` });
+  await db.applyBilling(id, await db.nextBillingSeq(id), { plan: 'legend', billingStatus: 'active', billingCancelsAt: null });
+  assert.equal((await call('DELETE', `/api/users/${id}`)).status, 503);
+  assert.ok(await db.getUser(id));
+});
+
+test('a changed email reaches Stripe, and the change survives Stripe being down', async (t) => {
+  const { call, stripe, shopper, db } = await setup(t);
+  const u = await shopper();
+  const change = async (email) => {
+    const token = randomUUID();
+    await db.saveEmailToken(createHash('sha256').update(token).digest('hex'), u.id, email, new Date(Date.now() + 60_000).toISOString());
+    return (await call('POST', '/api/auth/email', { token })).status;
+  };
+  const [first, second] = [`${randomUUID()}@example.com`, `${randomUUID()}@example.com`];
+  assert.equal(await change(first), 200);
+  assert.equal(stripe.customers.get(u.customer).email, first);
+  stripe.down = true;
+  assert.equal(await change(second), 200);
+  assert.equal((await db.getUser(u.id)).email, second);
 });
 
 test('the Cloudflare Worker passes the webhook body and signature through unchanged', async (t) => {

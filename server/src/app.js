@@ -8,7 +8,7 @@ import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
 import api from './routes/api.js';
-import { createService } from './service.js';
+import { HttpError, createService } from './service.js';
 import { createDb } from './store/db.js';
 import { createCache } from './store/cache.js';
 import { createPhotoStore } from './store/photos.js';
@@ -74,6 +74,8 @@ export async function buildApp({
   if (cronSecret && cronSecret.length < 32) throw new Error('CRON_SECRET must be at least 32 characters');
   const service = createService({
     db, cache, photos, mailer, pusher, billing, appUrl, log: app.log,
+    // Reminders only run with a CRON_SECRET, so it can sign their unsubscribe links too.
+    unsubscribeSecret: cronSecret,
     weather: weather === undefined ? createWeather({ cache }) : weather,
     ...(now ? { now } : {}),
   });
@@ -117,11 +119,12 @@ export async function buildApp({
     }
   });
 
-  // Before the routes: a plugin only inherits the handler that is set when it registers.
+  // Must come before the routes: a plugin keeps the handler that is set when
+  // it is registered.
   app.setErrorHandler((err, req, reply) => {
     const status = err.statusCode ?? 500;
     if (status >= 500) req.log.error(err);
-    reply.code(status).send({ error: status >= 500 && !err.expose ? 'Internal error' : err.message });
+    reply.code(status).send({ error: status >= 500 && !(err instanceof HttpError) ? 'Internal error' : err.message });
   });
 
   await app.register(api, { prefix: '/api', service, secureCookies, cronSecret });

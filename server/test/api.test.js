@@ -161,3 +161,9 @@ test('X-Forwarded-For is ignored unless a proxy is trusted', async () => {
     await limited.close();
   }
 });
+
+test('errors reach the client as { error: message }', async () => {
+  const r = await json('POST', '/api/auth/verify', { token: 'x'.repeat(30) });
+  assert.equal(r.status, 400);
+  assert.match(r.body.error, /sign-in link has expired/);
+});
